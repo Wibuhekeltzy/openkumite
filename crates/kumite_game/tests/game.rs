@@ -3024,6 +3024,38 @@ fn extra_fighters_3_4_plays_their_tekken_2_move() {
     assert!(stomps.iter().take(3).all(|m| (m.1, m.2) == (60, 6)), "P.Jack's stomps: 60, unblockable: {stomps:?}");
 }
 
+/// P.Jack's Giant Foot Stomp comes down as Tekken 3's Gun Jack's (#424): the same move (133 frames, active 94-100, air
+/// 40-100), entered in Tekken 2 by links 0x12 / 0x13, which only track (0x80069BCC / 0x80069C50; the jump toward the
+/// opponent, 0x80064180, is links 0x15..0x18's), so it goes as far as its motion. From the round's start (2000 apart)
+/// it flies over the opponent and strikes him from behind, as Gun Jack does on the PS1 (PCSX-Redux: 254 past him at
+/// the hit); 400 nearer it misses behind him, 400 farther it strikes in front.
+#[test]
+fn extra_fighters_stomp_lands_as_gun_jacks() {
+    let Some(a) = assets() else { return };
+    if !a.root.join("gamedata/movesets/moveset_t2_pjack.json").exists() {
+        return eprintln!("the Tekken 2 pack is not there: skipped");
+    }
+    // (how far past the opponent the stomp came down on him, the step before the hit: positive behind him)
+    let past = |model: usize, gap: f32| {
+        let mut g = load_vs_dummy(&a, [model, MODEL_71]);
+        g.fight.fighters[1].position.x += gap;
+        let hp = g.fight.fighters[1].health;
+        for pad in parse_script("n*20,3+4,n*130").unwrap() {
+            let d = g.fight.fighters[0].root().x - g.fight.fighters[1].root().x;
+            g.step([pad, Pad::default()]);
+            if g.fight.fighters[1].health < hp {
+                return Some(d);
+            }
+        }
+        None
+    };
+    for (gap, behind) in [(-400.0, None), (0.0, Some(true)), (400.0, Some(false))] {
+        let (p, j) = (past(922, gap), past(207, gap));
+        let side = |x: Option<f32>| x.map(|x| x > 0.0);
+        assert!(side(p) == behind && side(j) == behind, "{gap}: P.Jack {p:?}, Gun Jack {j:?}");
+    }
+}
+
 /// Angel and Alex play Devil's and Roger's Tekken 2 moves (#378: one set on the disc, its character gates testing the
 /// select slot, 0x800949B8; Angel had 86 of Devil's 103, Alex 116 of Roger's 118): the same moves and commands, only
 /// their voices, strike paths and throw victims their own.
