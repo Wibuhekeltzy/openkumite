@@ -91,6 +91,9 @@ pub struct Records {
     /// OPTION's DIFFICULTY (0 EASY, 1 MEDIUM, 2 HARD).
     #[serde(default = "medium")]
     pub difficulty: usize,
+    /// OPTION's FIGHT COUNT and ROUND TIME (`menu::FIGHT_COUNTS`, `menu::ROUND_TIMES` indexes; None: the defaults).
+    #[serde(default)]
+    pub rules: Option<[usize; 2]>,
     /// OpenKumite's graphics settings (OPTION > GRAPHICS).
     #[serde(default)]
     pub graphics: crate::graphics::Graphics,
@@ -138,6 +141,7 @@ impl Records {
     fn sanitize(&mut self) {
         let name = |n: &mut String, max: usize| *n = n.chars().filter(|c| !c.is_control()).take(max).collect();
         self.difficulty = self.difficulty.min(crate::menu::DIFFICULTIES.len() - 1);
+        self.rules = self.rules.map(|[c, t]| [c.min(crate::menu::FIGHT_COUNTS.len() - 1), t.min(crate::menu::ROUND_TIMES.len() - 1)]);
         self.page %= 3;
         self.time_attack.truncate(MAX_ROWS);
         self.survival.truncate(MAX_ROWS);

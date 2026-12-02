@@ -124,8 +124,28 @@ pub fn difficulty() -> usize {
 pub fn set_difficulty(d: usize) {
     DIFFICULTY.store(d.min(2), std::sync::atomic::Ordering::Relaxed);
 }
-/// OPTION's rows: DIFFICULTY, GRAPHICS, KEY CONFIGURATION, KEYBOARD, EXIT.
-const OPTION_ROWS: usize = 5;
+
+/// GAME OPTION's FIGHT COUNT (the rounds to win) and ROUND TIME (20..60 seconds, then no limit) values, the
+/// original's (0x800B96AC).
+pub const FIGHT_COUNTS: [&str; 5] = ["1", "2", "3", "4", "5"];
+pub const ROUND_TIMES: [&str; 6] = ["20 SEC", "30 SEC", "40 SEC", "50 SEC", "60 SEC", "NO LIMIT"];
+/// Their defaults: 2 rounds, 40 seconds.
+pub const RULES: [usize; 2] = [1, 2];
+/// OPTION's FIGHT COUNT and ROUND TIME as last set (kept in the save), as indexes into their values.
+static FIGHT_COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(RULES[0]);
+static ROUND_TIME: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(RULES[1]);
+
+pub fn rules() -> [usize; 2] {
+    [FIGHT_COUNT.load(std::sync::atomic::Ordering::Relaxed), ROUND_TIME.load(std::sync::atomic::Ordering::Relaxed)]
+}
+
+pub fn set_rules([count, time]: [usize; 2]) {
+    FIGHT_COUNT.store(count.min(FIGHT_COUNTS.len() - 1), std::sync::atomic::Ordering::Relaxed);
+    ROUND_TIME.store(time.min(ROUND_TIMES.len() - 1), std::sync::atomic::Ordering::Relaxed);
+}
+
+/// OPTION's rows: DIFFICULTY, FIGHT COUNT, ROUND TIME, GRAPHICS, KEY CONFIGURATION, KEYBOARD, EXIT.
+const OPTION_ROWS: usize = 7;
 
 /// A selectable character: id, name, model record per costume.
 #[derive(Clone, Debug)]
@@ -1014,11 +1034,11 @@ pub fn continue_call(countdown: u32) -> Option<kumite_game::sound::Call> {
     }
 }
 
-/// Back from OpenKumite's GRAPHICS (`cursor` 1) or KEY CONFIGURATION (2) to OPTIONS: Tekken Tag's on its ADJUST
+/// Back from OpenKumite's GRAPHICS (`cursor` 3) or KEY CONFIGURATION (4) to OPTIONS: Tekken Tag's on its ADJUST
 /// DISPLAY or CONTROLLER SETUP entry.
 fn options_back(roster: &Roster, cursor: usize, difficulty: usize) -> Screen {
     match roster.ttt {
-        Some(_) => Screen::Ttt(Box::new(crate::ttt::Front::options(cursor == 2))),
+        Some(_) => Screen::Ttt(Box::new(crate::ttt::Front::options(cursor == 4))),
         None => Screen::Options { frame: 0, cursor, difficulty },
     }
 }
@@ -1193,6 +1213,8 @@ pub enum Outcome {
     OpenKeyboard(usize),
     /// OPTION's DIFFICULTY changed: kept.
     Difficulty(usize),
+    /// OPTION's FIGHT COUNT or ROUND TIME changed: kept.
+    Rules([usize; 2]),
     /// The controls changed (KEY CONFIG): applied and kept.
     Controls(crate::controls::Controls),
     /// A graphics setting changed: apply and keep it.
@@ -1450,7 +1472,8 @@ impl Screen {
                 }
             }
             Screen::Options { cursor, difficulty, .. } => match key {
-                // DIFFICULTY, GRAPHICS (OpenKumite's own), KEY CONFIGURATION, KEYBOARD (OpenKumite's own), EXIT
+                // DIFFICULTY, FIGHT COUNT, ROUND TIME, GRAPHICS (OpenKumite's own), KEY CONFIGURATION, KEYBOARD
+                // (OpenKumite's own), EXIT
                 Key::Up => {
                     sfx::play(sfx::cursor());
                     *cursor = (*cursor + OPTION_ROWS - 1) % OPTION_ROWS;
@@ -1459,15 +1482,24 @@ impl Screen {
                     sfx::play(sfx::cursor());
                     *cursor = (*cursor + 1) % OPTION_ROWS;
                 }
-                Key::Start | Key::Button(_) if *cursor == 1 => {
+                // FIGHT COUNT, ROUND TIME: left / right (or a button: on) change the value, wrapping (0x800DCE20)
+                Key::Left | Key::Right | Key::Start | Key::Button(_) if *cursor == 1 || *cursor == 2 => {
+                    sfx::play(sfx::cursor());
+                    let (mut r, k) = (rules(), *cursor - 1);
+                    let n = [FIGHT_COUNTS.len(), ROUND_TIMES.len()][k];
+                    r[k] = if key == Key::Left { (r[k] + n - 1) % n } else { (r[k] + 1) % n };
+                    set_rules(r);
+                    return Outcome::Rules(r);
+                }
+                Key::Start | Key::Button(_) if *cursor == 3 => {
                     sfx::play(sfx::confirm());
                     return Outcome::OpenGraphics(*difficulty);
                 }
-                Key::Start | Key::Button(_) if *cursor == 2 => {
+                Key::Start | Key::Button(_) if *cursor == 4 => {
                     sfx::play(sfx::confirm());
                     return Outcome::OpenKeyConfig(*difficulty);
                 }
-                Key::Start | Key::Button(_) if *cursor == 3 => {
+                Key::Start | Key::Button(_) if *cursor == 5 => {
                     sfx::play(sfx::confirm());
                     return Outcome::OpenKeyboard(*difficulty);
                 }
@@ -1534,7 +1566,7 @@ impl Screen {
                     return o;
                 }
                 if g.done {
-                    *self = options_back(roster, 1, g.difficulty);
+                    *self = options_back(roster, 3, g.difficulty);
                 }
             }
             Screen::KeyConfig(k) => {
@@ -1542,7 +1574,7 @@ impl Screen {
                     return o;
                 }
                 if k.done {
-                    *self = options_back(roster, 2, k.difficulty);
+                    *self = options_back(roster, 4, k.difficulty);
                 }
             }
             Screen::Ttt(f) => match f.key(player, key, roster, seed) {
@@ -1556,7 +1588,7 @@ impl Screen {
                 }
                 if k.done {
                     let d = k.difficulty;
-                    *self = Screen::Options { frame: 0, cursor: 3, difficulty: d };
+                    *self = Screen::Options { frame: 0, cursor: 5, difficulty: d };
                 }
             }
             Screen::Tag(t) => match t.key(player, key, roster) {
@@ -2206,9 +2238,18 @@ fn draw_options(painter: &egui::Painter, v: &View, art: &Art, frame: u32, cursor
     // the options background: the title picture with its dark-blue CLUTs (rows 500-505)
     title_picture(painter, v, art, true);
     art.text(painter, v, 1, 6, crate::art::CENTRE - art.text_w(1, "OPTION") / 2.0, 120.0, "OPTION", Color32::WHITE);
-    let rows = [("DIFFICULTY", Some(DIFFICULTIES[difficulty])), ("GRAPHICS", None), ("KEY CONFIGURATION", None), ("KEYBOARD", None), ("EXIT", None)];
+    let [count, time] = rules();
+    let rows = [
+        ("DIFFICULTY", Some(DIFFICULTIES[difficulty])),
+        ("FIGHT COUNT", Some(FIGHT_COUNTS[count])),
+        ("ROUND TIME", Some(ROUND_TIMES[time])),
+        ("GRAPHICS", None),
+        ("KEY CONFIGURATION", None),
+        ("KEYBOARD", None),
+        ("EXIT", None),
+    ];
     for (k, (label, value)) in rows.iter().enumerate() {
-        let y = 220.0 + 48.0 * k as f32;
+        let y = 196.0 + 38.0 * k as f32;
         let colour = if k == cursor { 5 } else { 6 };
         match value {
             Some(val) => {
@@ -3338,5 +3379,20 @@ mod tests {
         s.key(0, Key::Up, &r, &mut seed);
         assert!(matches!(s.key(0, Key::Start, &r, &mut seed), Outcome::Exit));
         assert_eq!(sfx::take(), [sfx::cursor(), sfx::confirm()], "the cursor and the confirm sound");
+    }
+
+    /// #404: OPTION's FIGHT COUNT and ROUND TIME change with left / right, wrapping, and go to the save.
+    #[test]
+    fn option_sets_the_fight_count_and_round_time() {
+        let r = Roster::load(&crate::test_assets().join("gamedata"));
+        let mut s = Screen::Options { frame: 0, cursor: 1, difficulty: 1 };
+        assert!(matches!(s.key(0, Key::Right, &r, &mut 1), Outcome::Rules([2, 2])), "3 rounds");
+        s = Screen::Options { frame: 0, cursor: 2, difficulty: 1 };
+        for _ in 0..3 {
+            s.key(0, Key::Right, &r, &mut 1);
+        }
+        assert_eq!(rules(), [2, 5], "no limit after 60 seconds");
+        assert!(matches!(s.key(0, Key::Right, &r, &mut 1), Outcome::Rules([2, 0])), "wraps to 20 seconds");
+        set_rules(RULES);
     }
 }

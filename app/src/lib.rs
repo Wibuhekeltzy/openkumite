@@ -1016,6 +1016,16 @@ impl App {
         });
         // the run's rules: rounds, clock, full health, the health carried over (0x800516CC, rec10 0x800DA910)
         let mut rounds = ttt_rounds.unwrap_or(self.roster.modes.rounds_to_win);
+        // Tekken 3's OPTION: FIGHT COUNT and ROUND TIME, which the mode's start copies into the fight (0x800DAF2C;
+        // over 4, no limit: the timer does not count); Arcade's and VS's rounds, their clock and Team Battle's (the
+        // modes with rules of their own set theirs below). Not online (each computer has its own options) nor in the
+        // attract demo (its own)
+        let options = self.roster.ttt.is_none() && self.room.is_none() && self.net.is_none();
+        if options && setup.as_ref().is_some_and(|s| matches!(s.mode, Mode::Arcade | Mode::Versus | Mode::TeamBattle)) {
+            let [count, time] = menu::rules();
+            rounds = count as u32 + 1;
+            game.round_frames = if time < 5 { (time as u32 + 2) * 600 } else { u32::MAX / 2 };
+        }
         let run = self.run.as_ref().filter(|r| setup.as_ref().is_some_and(|s| s.mode == r.mode()));
         if let Some(run) = run {
             let (r, clock, max) = run.rules(&self.roster.modes);
@@ -4352,6 +4362,10 @@ impl App {
             Outcome::Difficulty(d) => {
                 menu::set_difficulty(d);
                 self.records.difficulty = d;
+                self.records.save();
+            }
+            Outcome::Rules(r) => {
+                self.records.rules = Some(r);
                 self.records.save();
             }
             Outcome::Controls(c) => {
@@ -9763,6 +9777,7 @@ fn new_app(root: std::path::PathBuf, args: Vec<String>) -> Result<Option<App>> {
     }
     let records = save::Records::load(&roster.modes.ta_defaults, &roster.modes.survival_defaults);
     menu::set_difficulty(records.difficulty);
+    menu::set_rules(records.rules.unwrap_or(menu::RULES));
     ttt::set_progress(records.ttt.clone());
     let graphics = records.graphics.clone().with_args(|n| arg(n), |n| flag(n))?;
     let graphics_preset = arg("--graphics").map(|p| graphics::Preset::parse(&p)).transpose()?;
