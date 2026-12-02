@@ -509,22 +509,22 @@ impl Art {
     /// `text` in font `font`, colour `colour` (the printf `%c`), top-left at screen (x, y).
     #[allow(clippy::too_many_arguments)]
     pub fn text(&self, painter: &egui::Painter, screen: &Screen, font: usize, colour: u32, x: f32, y: f32, text: &str, tint: Color32) {
-        self.text_clut(painter, screen, font, self.font_clut(font, colour), x, y, text, tint);
+        self.text_clut(painter, screen, font, self.font_clut(font, colour), x, y, 1.0, text, tint);
     }
 
-    /// `text` in font `font` through the CLUT at `clut` (a name plate's colours).
+    /// `text` in font `font` through the CLUT at `clut` (a name plate's colours), its width scaled by `sx`.
     #[allow(clippy::too_many_arguments)]
-    pub fn text_clut(&self, painter: &egui::Painter, screen: &Screen, font: usize, clut: [u32; 2], x: f32, y: f32, text: &str, tint: Color32) {
+    pub fn text_clut(&self, painter: &egui::Painter, screen: &Screen, font: usize, clut: [u32; 2], x: f32, y: f32, sx: f32, text: &str, tint: Color32) {
         let Some(f) = self.fonts.get(font) else { return };
         // (a line moves as one)
-        let screen = &screen.side(x + self.text_w(font, text) / 2.0);
+        let screen = &screen.side(x + self.text_w(font, text) * sx / 2.0);
         let mut cx = x;
         for ch in text.chars() {
             if let Some(&[u, v]) = f.glyphs.get(&ch) {
                 let t = Tex { page: f.page, bpp: f.bpp, u, v, clut: Some(clut) };
-                self.sprite(painter, screen, &["exe"], &t, f.w as u32, f.h as u32, cx, y, tint);
+                self.quad(painter, screen, &["exe"], &t, f.w as u32, f.h as u32, [cx, y, f.w * sx, f.h], [tint; 4]);
             }
-            cx += f.advance;
+            cx += f.advance * sx;
         }
     }
 

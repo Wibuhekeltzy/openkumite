@@ -920,6 +920,9 @@ fn team_icon(k: usize, down: usize, out: bool, frame: u32) -> (bool, bool) {
     (slashed, k < down || (slashed && frame & 0x10 == 0))
 }
 
+/// The widest of Tekken 3's name pictures (YOSHIMITSU's, 76 pixels).
+const NAME_W: f32 = 76.0;
+
 /// A name plate (0x8004E8B4 / Force 0x800B32AC): the model's name picture on a shaded plate in the costume's
 /// colours, its left edge at `x` (or its right edge, when `right`), at `y`. A sheet of names (Force's
 /// soldiers, one 16-row name per costume) shows its costume's row. Returns the name's width (None: nothing drawn).
@@ -932,12 +935,14 @@ pub fn name_plate(d: &HudData, painter: &egui::Painter, v: &View, art: &Art, mod
     let [ph, pdy, pad] = d.plate;
     let Some([w, h]) = art.indexed_size(&file) else {
         // an extra fighter has no name picture: its name in the HUD font in the name pictures' colours (their
-        // CLUT shades its glyphs alike: 1 the light face .. 0xA / 0xB the outline), on the plate strip
+        // CLUT shades its glyphs alike: 1 the light face .. 0xA / 0xB the outline), on the plate strip, narrowed to
+        // the widest name picture's width (Team Battle's eight icons come up to that plate)
         let name = d.extra_names.get(&model)?;
-        let w = art.text_w(0, name);
+        let full = art.text_w(0, name);
+        let w = full.min(NAME_W);
         let x = if right { x - w } else { x };
         art.quad(painter, v, &["exe"], &strip, 1, ph as u32, [x - pad, y + pdy, w + 2.0 * pad, ph], [Color32::WHITE; 4]);
-        art.text_clut(painter, v, 0, clut, x, y, name, Color32::WHITE);
+        art.text_clut(painter, v, 0, clut, x, y, w / full.max(1.0), name, Color32::WHITE);
         return Some(w);
     };
     let (w, sheet) = (w as f32, h > 16);
@@ -1012,6 +1017,20 @@ mod tests {
         assert_eq!(frames(0, 1, false), [(true, true); 2], "the one defeated before: slashed and still");
         assert_eq!(frames(1, 1, true), [(true, true), (true, false)], "the match lost: slashed and blinking");
         assert_eq!(frames(2, 1, true), [(false, false); 2], "the members after it: green");
+    }
+
+    /// #423: a name plate as wide as the widest name picture stays clear of Team Battle's eighth member icon on
+    /// either side (an extra fighter's name is narrowed to it).
+    #[test]
+    fn the_widest_name_plate_clears_eight_team_icons() {
+        let p = crate::test_assets().join("gamedata/screens.json");
+        let Ok(b) = kumite_fs::read(&p) else { return };
+        let d = HudData::load(&serde_json::from_slice(&b).unwrap(), &Value::Null);
+        let pad = d.plate[2];
+        let (a, b) = crate::art::span(d.team.icon_x(0, 7)[0], d.team.icon_x(0, 7)[1]);
+        assert!(d.name_x[0] + NAME_W + pad <= a.min(b) + 1.0, "P1's plate reaches the eighth icon at {}", a.min(b));
+        let (a, b) = crate::art::span(d.team.icon_x(1, 7)[0], d.team.icon_x(1, 7)[1]);
+        assert!(d.name_x[1] - NAME_W - pad >= a.max(b) - 1.0, "P2's plate reaches the eighth icon at {}", a.max(b));
     }
 
     /// The blink over a bar (0x8004EEE8): PUSH Pn START while frame & 0x30, FREE PLAY in the frames of 0x40, as the
