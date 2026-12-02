@@ -30,7 +30,7 @@ ok_tekken3_arcade_converter (optional packs beside it), on ok_converter_common.
 ## Assets
 
 The game converts your own copies itself, on its **Game data** screen: it opens when there is no game data yet, from
-the Game data button on the title screen, and with `--game-data`. It is the same screen on the desktops, in a browser
+the Game data button on the title screen and main menu (Tekken Tag Tournament's too), and with `--game-data`. It is the same screen on the desktops, in a browser
 and on Android (`app/src/gamedata/`), drawn by the engine in the manner of the game's menus, and it takes the keyboard
 (arrows, Enter, Esc), the mouse or a touchpad, touches and gamepads; a disc image dropped on the window goes to the game
 under the pointer. A conversion shows its progress and the time left, can be cancelled, and its log can be read and
@@ -106,8 +106,8 @@ On Android the app asks for the converted folder on its first screen and keeps a
 ## Running natively
 
 ```sh
-cargo run --release
-cargo run --release -- --help     # the full command line
+cargo run --release --bin openkumite
+cargo run --release --bin openkumite -- --help     # the full command line
 ```
 
 The game starts at the title screen. Modes include Arcade, VS, Team Battle, Time Attack, Survival, Force,

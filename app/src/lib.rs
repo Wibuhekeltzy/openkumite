@@ -6739,7 +6739,12 @@ impl App {
         }
         #[cfg(target_os = "android")]
         let mut touch = self.gamepads.as_ref().map(|g| g.touch.clone()).filter(|t| t.shown || t.edit.is_some());
-        let at_title = matches!(self.screen, Some(Screen::Title { .. } | Screen::Menu(_)));
+        // (Tekken Tag Tournament's title and main menu too: the way back to the MAIN GAME row)
+        let at_title = match &self.screen {
+            Some(Screen::Title { .. } | Screen::Menu(_)) => true,
+            Some(Screen::Ttt(f)) => matches!(f.page, ttt::Page::Title | ttt::Page::Menu { .. }),
+            _ => false,
+        };
         // desktops and browsers: the Game data button on the title and the main menu
         #[cfg(not(target_os = "android"))]
         let mut game_data = false;
@@ -9391,7 +9396,7 @@ pub fn main() -> Result<()> {
     // (--help needs no assets)
     let help = args.iter().skip(1).any(|a| a == "--help" || a == "-h");
     if help {
-        return run(Default::default(), args);
+        return run(Default::default(), Default::default(), args);
     }
     let env = |k: &str| std::env::var_os(k);
     let found = assetdir::find(&args, &env, std::env::current_exe().ok().as_deref(), std::env::consts::OS);
@@ -9416,7 +9421,7 @@ pub fn main() -> Result<()> {
     }
     let game_root = packs::game_root(&root, state.game);
     anyhow::ensure!(game_root.is_dir(), "{}: its pack has no {}", gamedata::NOT_YET, game_root.display());
-    run(game_root, args)
+    run(root, game_root, args)
 }
 
 /// `--help`: the command line.
@@ -9563,7 +9568,7 @@ pub fn main() {
         }
         return;
     }
-    if let Err(e) = run("assets".into(), args) {
+    if let Err(e) = run("assets".into(), "assets".into(), args) {
         log::error!("{e:#}");
         page_error(&format!("The game did not start: {e:#}"));
     }
@@ -9980,20 +9985,22 @@ fn new_app(root: std::path::PathBuf, args: Vec<String>) -> Result<Option<App>> {
     Ok(Some(app))
 }
 
-fn run(root: std::path::PathBuf, args: Vec<String>) -> Result<()> {
+/// `data`: the game data's folder (the Game data screen's); `root`: the main game's (Tekken Tag Tournament's is its pack's).
+#[cfg_attr(target_os = "android", allow(unused_variables))] // (Android's own screen keeps its data)
+fn run(data: std::path::PathBuf, root: std::path::PathBuf, args: Vec<String>) -> Result<()> {
     #[allow(unused_mut)] // (a browser's event loop takes it)
-    let Some(mut app) = new_app(root.clone(), args.clone())?
+    let Some(mut app) = new_app(root, args.clone())?
     else {
         return Ok(());
     };
     #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
-    EventLoop::new()?.run_app(&mut datascreen::Root::game(root, args, app))?;
+    EventLoop::new()?.run_app(&mut datascreen::Root::game(data, args, app))?;
     #[cfg(target_os = "android")]
     EventLoop::new()?.run_app(&mut app)?;
     #[cfg(target_arch = "wasm32")]
     {
         use winit::platform::web::EventLoopExtWebSys;
-        EventLoop::new()?.spawn_app(datascreen::Root::game(root, args, app));
+        EventLoop::new()?.spawn_app(datascreen::Root::game(data, args, app));
     }
     Ok(())
 }
