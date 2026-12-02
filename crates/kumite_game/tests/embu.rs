@@ -52,3 +52,28 @@ fn every_embu_model_casts_a_shadow() {
         }
     }
 }
+
+/// #415: the bonus cast's copying character (models 30 and 31) plays its kata without its stick (drawn only as the
+/// sword fighter, 0x8003615C): its `bone_` nodes are shrunk to nothing on every frame it shows.
+#[test]
+fn the_embus_copying_character_holds_no_stick() {
+    let root = std::env::var_os("OPENKUMITE_ASSETS").map_or_else(|| std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets"), std::path::PathBuf::from);
+    let Ok(assets) = kumite_assets::Assets::new(&root) else { return };
+    let Ok(data) = kumite_game::embu::EmbuData::load(&assets) else { return };
+    let mut s = kumite_game::embu::EmbuScene::new(&assets, Arc::new(data), 2).unwrap();
+    let mut shown = 0;
+    while !s.done {
+        s.step();
+        for k in 0..2 {
+            let m = s.models[k];
+            let Some((pose, _)) = s.pose(k).filter(|_| m == 30 || m == 31) else { continue };
+            let sticks: Vec<usize> = s.characters[&m].nodes.iter().enumerate().filter(|(_, n)| n.name.starts_with("bone_")).map(|(i, _)| i).collect();
+            assert!(!sticks.is_empty(), "model {m} has no stick node");
+            for n in sticks {
+                assert!(pose[n].x_axis.length() < 1e-6, "model {m}: the stick (node {n}) is drawn");
+            }
+            shown += 1;
+        }
+    }
+    assert!(shown > 0, "the copying character never showed");
+}

@@ -142,6 +142,8 @@ pub struct EmbuScene {
     pub variant: usize,
     /// The characters by model index.
     pub characters: HashMap<usize, Arc<Character>>,
+    /// Nodes not drawn, by model index: the copying character's stick.
+    hidden: HashMap<usize, Vec<usize>>,
     /// Per slot: the model index it shows, and its state.
     pub models: [usize; 2],
     slots: [Slot; 2],
@@ -162,14 +164,25 @@ impl EmbuScene {
     pub fn new(assets: &Assets, data: Arc<EmbuData>, variant: usize) -> Result<Self> {
         let v = data.variants.get(variant).context("embu variant")?;
         let mut characters = HashMap::new();
+        // (the copying character holds its stick only as the sword fighter, 0x8003615C: not in its own kata)
+        let roster: serde_json::Value = kumite_sim::data::load(&assets.root.join("gamedata/roster.json")).unwrap_or_default();
+        let copier = |m: usize| {
+            let mut entries = roster["selections"]["entries"].as_array().into_iter().flatten();
+            entries.any(|e| e["model_record"].as_u64() == Some(record(m) as u64) && e["character"].as_i64() == Some(crate::COPIER))
+        };
+        let mut hidden = HashMap::new();
         for (m, file) in &v.models {
             let m: usize = m.parse()?;
-            characters.insert(m, Arc::new(assets.character_file(file)?));
+            let ch = assets.character_file(file)?;
+            if copier(m) {
+                hidden.insert(m, crate::copy_hidden(&ch, crate::COPIER));
+            }
+            characters.insert(m, Arc::new(ch));
         }
         let yaw = data.actors.facing as f32 * std::f32::consts::TAU / 65536.0;
         let models = v.initial_models;
         let c = -data.wait_frames;
-        Ok(Self { data, variant, characters, models, slots: [Slot::Hidden; 2], shown: [None; 2], next: 0, c, fade: None, white: 0, done: false, events: Vec::new(), yaw })
+        Ok(Self { data, variant, characters, hidden, models, slots: [Slot::Hidden; 2], shown: [None; 2], next: 0, c, fade: None, white: 0, done: false, events: Vec::new(), yaw })
     }
 
     /// One 60 Hz frame.
@@ -263,7 +276,13 @@ impl EmbuScene {
         let r = ch.clips[clip].translations[root].as_ref().map_or(Vec3::ZERO, |t| t[(idx as usize).min(t.len().saturating_sub(1))] * UNITS);
         let (sn, cs) = self.yaw.dsin_cos();
         let at = Vec3::new(r.x * cs + r.z * sn, 0.0, -r.x * sn + r.z * cs);
-        Some((ch.pose(clip, idx as usize, true), placement(at, self.yaw)))
+        let mut pose = ch.pose(clip, idx as usize, true);
+        for &n in self.hidden.get(&self.models[s]).into_iter().flatten() {
+            if let Some(m) = pose.get_mut(n) {
+                *m *= Mat4::from_scale(Vec3::ZERO);
+            }
+        }
+        Some((pose, placement(at, self.yaw)))
     }
 
     /// The camera: eye and target in metres (y up), key c + 1 of the chained shots.
