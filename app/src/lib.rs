@@ -4864,7 +4864,7 @@ impl App {
     /// The attract demo fight (battle type 6, 0x800D2E3C): P1 the next of the demo list (unlocked only), P2 picked
     /// from the frame counter, never the same; P1's stage and music, AI level 4, 125 health; one round.
     fn start_demo(&mut self) {
-        let list: Vec<usize> = self.attract_demo_list.iter().filter_map(|&id| self.roster.characters.iter().position(|c| c.id == id)).collect();
+        let list = demo_list(&self.roster, &self.attract_demo_list);
         let n = list.len();
         if n < 2 {
             return self.request_title();
@@ -9425,6 +9425,13 @@ pub fn main() -> Result<()> {
     run(root, game_root, args)
 }
 
+/// The attract demo's fighters (roster indexes): the demo list's (character ids) there are, then the extra fighters,
+/// whom the original's list cannot name.
+fn demo_list(roster: &Roster, ids: &[usize]) -> Vec<usize> {
+    let extras = roster.characters.iter().filter(|c| !c.prefix.is_empty()).map(|c| c.id);
+    ids.iter().copied().chain(extras).filter_map(|id| roster.index_of(id)).collect()
+}
+
 /// `--help`: the command line.
 const HELP: &str = "\
 OpenKumite, a 3D fighting game engine that plays the data converted from your own game discs. Usage: openkumite [OPTIONS]
@@ -10008,6 +10015,19 @@ fn run(data: std::path::PathBuf, root: std::path::PathBuf, args: Vec<String>) ->
 
 #[cfg(test)]
 mod tests {
+    /// #416: the attract demo brings the extra fighters (Tekken 2's) too, after the original's list.
+    #[test]
+    fn the_demo_fights_bring_the_extra_fighters() {
+        let roster = super::Roster::load(&crate::test_assets().join("gamedata"));
+        if roster.characters.is_empty() {
+            return;
+        }
+        let ids = [1, 8, 0];
+        let list: Vec<usize> = super::demo_list(&roster, &ids).into_iter().map(|i| roster.characters[i].id).collect();
+        assert!(list.starts_with(&ids), "the original's first: {list:?}");
+        assert!(roster.characters.iter().filter(|c| !c.prefix.is_empty()).all(|c| list.contains(&c.id)), "{list:?}");
+    }
+
     /// #352: Hong Kong's light 3 from green (cos 1, p 0) through yellow to red (p 0x800) and back, as 0x80082664
     /// blends it (p 0x400: f 512, 255 - 127).
     #[test]
