@@ -6105,10 +6105,11 @@ impl App {
             }
             return true;
         }
-        // (online: no pause, the other side's fight goes on)
+        // (online: no pause, the other side's fight goes on; only while the round is fought: Tekken 3's 0x8002B9EC at
+        // round state 1, Tekken Tag's 0x36E020 at gp-0x7268 1, not in the call nor after the K.O.)
         let online = self.net.is_some();
         match (&mut fight.pause, key) {
-            (None, Key::Back | Key::Start) if online => {}
+            (None, Key::Back | Key::Start) if online || fight.bout.phase != Phase::Fight => {}
             (None, Key::Back | Key::Start) => {
                 menu::sfx::play(menu::sfx::pick());
                 fight.pause = Some((0, player));
