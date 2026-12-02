@@ -2943,6 +2943,30 @@ fn p_jacks_flight_win_pose_raises_dust_at_his_feet() {
     assert!(puffs.len() >= 8 && puffs.iter().all(|&f| f >= 150), "the dust's frames: {puffs:?}");
 }
 
+/// Tekken 2's Devil (model 934): his first win pose (slot 0x19B, Tekken 3's 0xD67) fires the beam from his head, its
+/// active frames 118-250 after the first (0x8007570C): 200 a frame straight up for 9 frames, then swaying, fading as
+/// it goes (#411: no beam; ok_tekken2_converter INSTALL 17).
+#[test]
+fn devils_win_pose_fires_the_beam_from_his_head() {
+    let Some(a) = assets() else { return };
+    let Ok(mut g) = Game::load(&a, [934, MODEL_71]) else { return eprintln!("the Tekken 2 pack is not there: skipped") };
+    let mut v = Vfx::new(&a);
+    assert!(g.fight.fighters[0].play_alias(kumite_game::bout::WIN_POSES[0]));
+    let mut beams = Vec::new();
+    for _ in 0..260 {
+        g.step([Pad::default(); 2]);
+        v.step(&g);
+        let f = &g.fight.fighters[0];
+        beams.extend(v.ribbons.iter().map(|r| (f.frame, (r.to - r.from) * 1000.0, r.level)));
+    }
+    let frames: Vec<u32> = beams.iter().map(|b| b.0).collect();
+    assert_eq!(frames, (119..=250).collect::<Vec<_>>(), "the beam's frames");
+    assert_eq!(beams[0].1.y.round(), 200.0, "its first frame");
+    assert!(beams[8..].iter().all(|b| b.1.y.round() == 1800.0), "9 frames up, then as long");
+    assert!(beams[20].1.x != 0.0 || beams[20].1.z != 0.0, "swaying from its 10th frame");
+    assert!(beams[0].2 > 0.99 && beams[131].2 < 0.2, "fading: {} .. {}", beams[0].2, beams[131].2);
+}
+
 /// Nina's f+1+2 knocks Paul back into common_189, an airborne state with a jump window (1..33) and no ground impact of
 /// its own: its last frame lands with the juggle landing's dust (0x8004033C -> 0x80040880), as the PS1 does
 /// (PCSX-Redux: 0x8004AC84 on P2's reaction frame 33).

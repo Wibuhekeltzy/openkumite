@@ -58,6 +58,8 @@ pub struct CharSpark {
     pub sheet: usize,
     /// Its aura's particles while it is drawn (Unknown's, 0x3A5FA0).
     pub aura: Vec<Aura>,
+    /// Tekken 2's beam (Devil's and Angel's win pose): its cell of the sheet and its moves (index, active frames).
+    pub beam: Option<(u32, Vec<(usize, i32, i32)>)>,
 }
 
 /// An aura particle (effects.json `aura`): its special slot, the points it lies at the mean of ([node, metres along
@@ -198,6 +200,11 @@ impl EffectsData {
                                 }
                             })
                             .collect(),
+                        beam: c["beam"]["cell"].as_u64().map(|cell| {
+                            let n = |m: &serde_json::Value, k: usize| m[k].as_i64().unwrap_or(0);
+                            let moves = c["beam"]["moves"].as_array().into_iter().flatten();
+                            (cell as u32, moves.map(|m| (n(m, 0) as usize, n(m, 1) as i32, n(m, 2) as i32)).collect())
+                        }),
                     },
                 ))
             })
@@ -260,7 +267,7 @@ struct Laser {
 }
 
 /// A strip drawn across the screen along a segment (0x3A8BC0's quads): from, to (metres), its half width (metres
-/// at the segment), its sheet and cell; added.
+/// at the segment), its sheet and cell, its level (1 = as drawn); added.
 #[derive(Clone, Copy, Debug)]
 pub struct Ribbon {
     pub from: Vec3,
@@ -268,6 +275,7 @@ pub struct Ribbon {
     pub half: f32,
     pub sheet: usize,
     pub cell: u32,
+    pub level: f32,
 }
 
 /// The sprite size, whatever the distance: 0x80076E70 draws 32 texels x 0x2E0B / SZ pixels (the GTE's SZ3, 0x80036AD4's
@@ -655,7 +663,8 @@ impl Vfx {
         self.flares.clear();
         for (i, f) in fight.fighters.iter().enumerate() {
             let (pose, place) = game.pose(i);
-            let bones = crate::volumes(&game.bodies[i], &pose, place).bones;
+            let v = crate::volumes(&game.bodies[i], &pose, place);
+            let bones = v.bones;
             let [a0, a1] = f.current_move(&fight.data).active.map(|v| v as i32);
             let (k, n) = (f.frame as i32 - a0, a1 - a0 + 30);
             match f.laser(&fight.data, &bones).filter(|_| (0..n).contains(&k)) {
@@ -665,9 +674,30 @@ impl Vfx {
                     let head = bones.get(2).copied().unwrap_or(p) / UNITS;
                     self.laser(i, models[i], p / UNITS, q / UNITS, head, (n - k) as f32 / n as f32, wide);
                 }
-                None => self.laser_off(i),
+                None => {
+                    self.laser_off(i);
+                    self.t2_beam(models[i], f, v.slots[0].w_axis.truncate());
+                }
             }
         }
+    }
+
+    /// Tekken 2's beam (0x8007570C: a move of +0x12 bit 0x10 striking with bone 0x14, slot 0x19B's: Devil's and
+    /// Angel's win pose) from the head `head` (units) of a fighter of model record `model`: on its active window's
+    /// frames after the first (0x80075D38) Tekken Tag's sweep from 100 over the head, 200 a frame up (0x80076598),
+    /// drawn as a strip of its picture (0x800750A0: 16 texels across, added) w / 4 wide, w = 130 t + 70, its colour
+    /// (255, 255, 0) x t, t its frames left of the window + 30 over those.
+    fn t2_beam(&mut self, model: usize, f: &kumite_sim::Fighter, head: Vec3) {
+        let Some(c) = self.data.as_ref().and_then(|d| d.characters.get(&model)) else { return };
+        let Some((cell, moves)) = &c.beam else { return };
+        let Some(&(_, a0, a1)) = moves.iter().find(|m| f.current.bank == kumite_sim::data::Bank::Own && m.0 == f.current.index) else { return };
+        let k = f.frame as i32 - a0;
+        if !(1..=a1 - a0).contains(&k) {
+            return;
+        }
+        let t = (a1 - a0 + 30 - k) as f32 / (a1 - a0 + 30) as f32;
+        let (p, q) = kumite_sim::laser_sweep(head, f.yaw, k, 100, 200);
+        self.ribbons.push(Ribbon { from: p / UNITS, to: q / UNITS, half: (130.0 * t + 70.0) / 8.0 / UNITS, sheet: c.sheet, cell: *cell, level: t });
     }
 
     /// Logs what the frame the game just recorded spawned (a new round starts the record again).
@@ -753,7 +783,7 @@ impl Vfx {
             *j %= 7;
             let cells = if k == 0 { end } else { rest };
             let cell = cells.get(*j as usize).copied().unwrap_or(0);
-            self.ribbons.push(Ribbon { from: to - step * k as f32, to: to - step * (k + 1) as f32, half: 7200.0 * width * GS_W, sheet: set.sheet, cell });
+            self.ribbons.push(Ribbon { from: to - step * k as f32, to: to - step * (k + 1) as f32, half: 7200.0 * width * GS_W, sheet: set.sheet, cell, level: 1.0 });
             *j += 1;
         }
         if dust {

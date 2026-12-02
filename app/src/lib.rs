@@ -8104,7 +8104,7 @@ fn ribbon_quads<'a>(ribbons: impl Iterator<Item = &'a kumite_game::vfx::Ribbon>,
         let side = (b.to - b.from).cross(cam.eye - (b.from + b.to) * 0.5).normalize_or_zero() * b.half;
         let (u0, v0) = ((b.cell % cols) as f32 / cols as f32, (b.cell / cols) as f32 / rows as f32);
         let (u1, v1) = (u0 + 1.0 / cols as f32, v0 + 1.0 / rows as f32);
-        let corner = |p: glam::Vec3, u: f32, v: f32| StaticVertex { pos: p.to_array(), uv: [u, v], color: [1.0; 4], cell: [0.0; 4], normal: [0.0; 4] };
+        let corner = |p: glam::Vec3, u: f32, v: f32| StaticVertex { pos: p.to_array(), uv: [u, v], color: [b.level, b.level, b.level, 1.0], cell: [0.0; 4], normal: [0.0; 4] };
         let q = [corner(b.from - side, u0, v0), corner(b.to - side, u1, v0), corner(b.from + side, u0, v1), corner(b.to + side, u1, v1)];
         add.extend([q[0], q[2], q[1], q[1], q[2], q[3]]);
     }

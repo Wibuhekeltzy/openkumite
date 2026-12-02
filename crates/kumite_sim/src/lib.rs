@@ -2881,7 +2881,7 @@ impl Fighter {
 pub fn laser_line(kind: u32, head: Vec3, yaw: f32, k: i32) -> Option<(Vec3, Vec3)> {
     let cut = |v: i32, t: i32| v * t / 0x8000;
     if kind == 3 {
-        return Some(laser_sweep(head, yaw, k));
+        return Some(laser_sweep(head, yaw, k, 160, 800));
     }
     let [up15, out15] = tag_sin_cos(-0xAAA as f32 * ANGLE);
     // (step along the facing and up; the place back along the facing and up)
@@ -2898,19 +2898,20 @@ pub fn laser_line(kind: u32, head: Vec3, yaw: f32, k: i32) -> Option<(Vec3, Vec3
     Some((start, end))
 }
 
-/// Devil's sweep (0x378C48), `k` frames on: from 140 back and 160 over the head, 800 a frame straight up to 6400
-/// (k 1-9), then on from k 10 its top turns 0x200 a frame about the facing, back at ±0x3000 (gp-0x7194, -0x7192), and
-/// leans along that way by rand() & 0x3FF over 4096 of the sine.
+/// Devil's sweep (0x378C48), `k` frames on: from 140 back and `high` (160) over the head, `step` (800) a frame
+/// straight up to 6400 (k 1-9), then on from k 10 its top turns 0x200 a frame about the facing, back at ±0x3000
+/// (gp-0x7194, -0x7192), and leans along that way by rand() & 0x3FF over 4096 of the sine. Tekken 2's (0x80076598,
+/// his win pose's) is the same from 100 over the head, 200 a frame.
 /// shortcut: the lean's rand() is a fixed stream from `k`, not the game's libc stream (0x40FBD0); share that stream
 /// to match its sway
-fn laser_sweep(head: Vec3, yaw: f32, k: i32) -> (Vec3, Vec3) {
+pub fn laser_sweep(head: Vec3, yaw: f32, k: i32, high: i32, step: i32) -> (Vec3, Vec3) {
     let cut = |v: i32, t: i32| v * t / 0x8000;
     let [s, c] = tag_sin_cos(yaw);
-    let start = head + Vec3::new(-cut(140, s) as f32, 160.0, -cut(140, c) as f32);
+    let start = head + Vec3::new(-cut(140, s) as f32, high as f32, -cut(140, c) as f32);
     if k <= 0 {
         return (start, start);
     }
-    let up = (800 * k).min(6400) as f32;
+    let up = (step * k.min(9)).min(6400) as f32;
     let (mut angle, mut back) = (0i32, false);
     for _ in 10..=k {
         angle += if back { -0x200 } else { 0x200 };
@@ -5053,14 +5054,14 @@ mod tests {
     #[test]
     fn devils_sweep_rises_then_sways() {
         let head = Vec3::new(0.0, 1900.0, 0.0);
-        let (start, end) = laser_sweep(head, 0.0, 0);
+        let (start, end) = laser_sweep(head, 0.0, 0, 160, 800);
         // (sines of 4095 x 8: 140 is 139 along)
         assert_eq!((start, end), (head + Vec3::new(0.0, 160.0, -139.0), start));
-        let up: Vec<f32> = (1..=10).map(|k| (laser_sweep(head, 0.0, k).1 - start).y).collect();
+        let up: Vec<f32> = (1..=10).map(|k| (laser_sweep(head, 0.0, k, 160, 800).1 - start).y).collect();
         assert_eq!(up, [800.0, 1600.0, 2400.0, 3200.0, 4000.0, 4800.0, 5600.0, 6400.0, 6400.0, 6400.0]);
-        assert_eq!(laser_sweep(head, 0.0, 9).1.x, start.x);
+        assert_eq!(laser_sweep(head, 0.0, 9, 160, 800).1.x, start.x);
         for k in 10..120 {
-            let d = laser_sweep(head, 0.0, k).1 - start;
+            let d = laser_sweep(head, 0.0, k, 160, 800).1 - start;
             assert!(d.x.abs() < 1024.0 && d.z.abs() < 1024.0 && d.y == 6400.0, "{k} {d}");
         }
     }
