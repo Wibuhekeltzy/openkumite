@@ -644,6 +644,9 @@ pub struct Renderer {
     pub negative: Option<[f32; 3]>,
     /// A white texel for the untextured particles.
     white: Option<Arc<Texture>>,
+    /// The frame before: the 4:3 middle of what the 3D was drawn in, for a mesh that shows it (blend 5: Tekken 2's
+    /// Devil stage's window, which shows the other frame buffer), and its bind group.
+    previous: Option<(wgpu::Texture, wgpu::BindGroup)>,
     adapter_name: String,
     /// The GPU's kind (discrete, integrated, software; a browser does not tell).
     device_type: wgpu::DeviceType,
@@ -1104,6 +1107,7 @@ impl Renderer {
             blobs: Vec::new(),
             backdrop: Vec::new(),
             negative: None,
+            previous: None,
             white: None,
             adapter_name,
             device_type: info.device_type,
@@ -1167,7 +1171,7 @@ impl Renderer {
                 sample_count: 1,
                 dimension: wgpu::TextureDimension::D2,
                 format: self.frame_format,
-                usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_SRC,
                 view_formats: views,
             });
             let depth = self
@@ -1734,6 +1738,38 @@ impl Renderer {
             let ov = wgpu::TextureViewDescriptor { format: Some(overlay_format), ..Default::default() };
             (t.colour.create_view(&Default::default()), t.colour.create_view(&ov), t.depth.clone(), t.size)
         });
+        // the frame before, wanted by a mesh: what the 3D is drawn in, its 4:3 middle (the original's picture) copied
+        // after it
+        let source = match (&self.scene, &frame) {
+            (Some(t), _) if scene.is_some() => Some(t.colour.clone()),
+            (_, Some(f)) => self.config.usage.contains(wgpu::TextureUsages::COPY_SRC).then(|| f.texture.clone()),
+            (_, None) => self.offscreen.clone(),
+        }
+        .filter(|_| sky.iter().any(|m| m.blend == 5));
+        let rect = source.as_ref().map(|s| {
+            let (w, h) = (s.width(), s.height());
+            let (cw, ch) = if w * 3 > h * 4 { (h * 4 / 3, h) } else { (w, w * 3 / 4) };
+            (wgpu::Origin3d { x: (w - cw) / 2, y: (h - ch) / 2, z: 0 }, wgpu::Extent3d { width: cw.max(1), height: ch.max(1), depth_or_array_layers: 1 })
+        });
+        if let (Some(s), Some((_, size))) = (&source, rect) {
+            if self.previous.as_ref().is_none_or(|p| p.0.size() != size || p.0.format() != s.format()) {
+                let (format, srgb) = (s.format(), s.format().add_srgb_suffix());
+                let views = [srgb];
+                let texture = self.device.create_texture(&wgpu::TextureDescriptor {
+                    label: Some("previous frame"),
+                    size,
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format,
+                    usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                    view_formats: if srgb != format { &views } else { &[] },
+                });
+                // (sampled through its sRGB view: its bytes are the frame's)
+                let group = self.bind(&texture.create_view(&wgpu::TextureViewDescriptor { format: Some(srgb), ..Default::default() }), &self.sampler);
+                self.previous = Some((texture, group));
+            }
+        }
         // anti-aliased: the passes draw into the samples, resolved into the scene's target
         let msaa = self.scene.as_ref().and_then(|t| t.msaa.as_ref().map(|m| (m.2.clone(), m.3.clone(), t.reload[usize::from(gamma)].clone())));
         // the glow's pipelines and targets, wanted with something added to glow
@@ -1889,10 +1925,15 @@ impl Renderer {
             for (pipeline, meshes) in order {
                 // (the grass's full texels: a sky mesh's cut as the drum's)
                 let full = if std::ptr::eq(pipeline, &pipes.static_pipeline) { &pipes.static_z_pipeline } else { pipeline };
-                for (blend, pipeline) in [(0, pipeline), (4, full)] {
+                for (blend, pipeline) in [(0, pipeline), (5, pipeline), (4, full)] {
                     pass.set_pipeline(pipeline);
                     for m in meshes.iter().filter(|m| m.blend == blend && !m.late && !m.first) {
-                        pass.set_bind_group(1, m.texture.group(smooth), &[]);
+                        let group = match (m.blend, &self.previous) {
+                            (5, Some(p)) => &p.1,
+                            (5, None) => continue,
+                            _ => m.texture.group(smooth),
+                        };
+                        pass.set_bind_group(1, group, &[]);
                         pass.set_vertex_buffer(0, m.vbuf.slice(..));
                         pass.set_index_buffer(m.ibuf.slice(..), wgpu::IndexFormat::Uint32);
                         pass.draw_indexed(0..m.count, 0, 0..1);
@@ -1906,7 +1947,7 @@ impl Renderer {
         // (the grass's blended texels after the floor's strips: the PS2 draws every cell's ground, its overlay and its
         // painted shadow (ALPHA 0x89) before any cell's grass)
         let statics_in_order = statics.iter().filter(|m| m.blend != 4).chain(statics.iter().filter(|m| m.blend == 4));
-        let strips: Vec<(usize, &StaticMesh)> = statics_in_order.map(|m| (0, *m)).chain(sky.iter().map(|m| (3, *m))).filter(|(_, m)| m.blend > 0 && !m.late).collect();
+        let strips: Vec<(usize, &StaticMesh)> = statics_in_order.map(|m| (0, *m)).chain(sky.iter().map(|m| (3, *m))).filter(|(_, m)| matches!(m.blend, 1..=4) && !m.late).collect();
         // (then the late meshes: opaque with the stage's depth, then their own strips)
         let late = sky.iter().filter(|m| m.late);
         let late = late.clone().filter(|m| matches!(m.blend, 0 | 4)).map(|m| (usize::MAX, *m)).chain(late.filter(|m| matches!(m.blend, 1..=3)).map(|m| (3, *m)));
@@ -2165,6 +2206,13 @@ impl Renderer {
             pass.set_pipeline(&self.glow_add[usize::from(gamma)]);
             pass.set_bind_group(0, &gl.groups[0], &[]);
             pass.draw(0..3, 0..1);
+        }
+        if let (Some(s), Some((at, size)), Some(p)) = (&source, rect, &self.previous) {
+            enc.copy_texture_to_texture(
+                wgpu::TexelCopyTextureInfo { texture: s, mip_level: 0, origin: at, aspect: Default::default() },
+                wgpu::TexelCopyTextureInfo { texture: &p.0, mip_level: 0, origin: Default::default(), aspect: Default::default() },
+                size,
+            );
         }
         // the scene to the window
         if let (Some(t), Some(_)) = (self.scene.as_ref(), &scene) {
