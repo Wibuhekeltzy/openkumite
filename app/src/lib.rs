@@ -135,12 +135,15 @@ const STEP: Duration = Duration::from_nanos(16_666_667);
 /// GPU resources for a loaded fight.
 struct Scene {
     sky: Vec<StaticMesh>,
-    /// The `sky` meshes that move (an arcade stage's carousel, helicopter rotors and flames), and the 60 Hz steps
+    /// The `sky` meshes that move (an arcade stage's carousel, helicopter and flames), and the 60 Hz steps
     /// since the stage was loaded.
     moving: Vec<Moving>,
     /// Tekken Tag's looping texture channels: each one, its texture, its frames' texels and the frame it shows.
     channels: Vec<(kumite_assets::TextureChannel, Arc<kumite_render::Texture>, Vec<kumite_assets::Image>, Option<usize>)>,
     frame: u64,
+    /// The step the round ended on (K.O. or time up), until the next round: what an arcade stage's helicopter flies
+    /// from (its objects `ko_flight_K`).
+    ko: Option<u64>,
     /// The floor map's repeat period (m), when the floor follows the fighters.
     floor_period: Option<[f32; 2]>,
     /// The drum's base below the floor (m), its view-space Y scale, drawn before the floor (stages.json `drum_first`).
@@ -885,6 +888,19 @@ impl Scene {
                     }
                 }
                 MovingKind::Track { vertices, chain, place } => {
+                    // (an arcade stage's helicopter, `ko_flight_K`: neither drawn nor moved until the round is over
+                    // (0x801E2A2C), then the way K the game picked when it set the stage up (0x801E3DE0: the frame
+                    // counter's low bits), from its first key, held on its last)
+                    // shortcut: the way picked by the step the round ended on; upgrade: by the round's start
+                    let way = chain.first().and_then(|j| j.name.strip_prefix("ko_flight_")).and_then(|k| k.parse::<u64>().ok());
+                    let frame = match (way, self.ko) {
+                        (None, _) => frame,
+                        (Some(k), Some(ko)) if k == ko & 3 => (frame - ko).min(chain[0].translations.len().saturating_sub(2) as u64),
+                        _ => {
+                            r.move_mesh(mesh, &vertices.iter().map(|v| StaticVertex { pos: [0.0; 3], ..*v }).collect::<Vec<_>>());
+                            continue;
+                        }
+                    };
                     let m = kumite_assets::Joint::chain_with(chain, frame, *place, self.eye, &|name| over.get(name).copied());
                     // (a fading object: its colours times its brightness)
                     let k = chain.last().and_then(|j| fades.get(&j.name)).copied().unwrap_or(1.0);
@@ -1598,6 +1614,7 @@ impl App {
             moving: vec![],
             channels: vec![],
             frame: 0,
+            ko: None,
             sky_base_y: 0.0,
             sky_y_scale: 1.0,
             sky_first: false,
@@ -2025,8 +2042,13 @@ impl App {
             _ => None,
         };
         let mut thunder = vec![];
+        let over = self.fight.as_ref().map(|f| !matches!(f.bout.phase, Phase::Intro | Phase::TeamIntro { .. } | Phase::Call | Phase::Fight));
         if let Some(s) = self.scene.as_mut().filter(|_| !paused) {
             s.frame += 1;
+            s.ko = match over {
+                Some(true) => s.ko.or(Some(s.frame)),
+                _ => None,
+            };
             if let Some(mid) = arena {
                 s.arena = glam::Vec3::new(mid.x, 0.0, mid.z) / kumite_game::UNITS;
             }
