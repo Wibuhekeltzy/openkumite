@@ -130,8 +130,8 @@ pub struct Ball {
     pub squash_axis: [i32; 3],
     resting: i32,
     bump_cooldown: i32,
-    /// The last hitter's move (the third player struct's frozen copy): who, and its damage.
-    p3: Option<usize>,
+    /// The last hitter's move (the third player struct's frozen copy): who, and the move it hit the ball with.
+    p3: Option<(usize, crate::Current)>,
     /// The KO replay passes (2; 6 after an IRON power K.O.).
     pub replay_passes: u32,
     pub events: Vec<BallEvent>,
@@ -496,7 +496,7 @@ impl Fight {
                                 continue;
                             }
                             // the forced hit, from the ball's spot, with the last hitter as the attacker
-                            let attacker = b.p3.unwrap_or(self.ball_target(v));
+                            let attacker = b.p3.map_or_else(|| self.ball_target(v), |p| p.0);
                             // a juggle hit: the air table's reaction and its pop, whatever the loser plays (on the PS1 Gon
                             // standing took alias 0xD56 through 0x8002F074, read in PCSX-Redux); 2 ON 2's partners alike
                             if let Some(quadrant) = self.actor(v).map(|fv| crate::direction_quadrant(fv.yaw, fv.root(), to_sim(b.pos))) {
@@ -566,11 +566,11 @@ impl Fight {
         let mv = f.current_move(gd);
         let (dmg, mask) = (if mv.damage_type == 1 { 0 } else { mv.damage }, mv.attack_mask.mask);
         let airborne = f.posture(gd) & posture::AIRBORNE != 0 || f.air.is_some() || f.airborne_flag(gd);
-        let (moveset, alias) = (f.moveset.moveset_id, f.alias);
+        let (moveset, alias, current) = (f.moveset.moveset_id, f.alias, f.current);
         let (spd, lob, g) = (b.kind.speed_unit, b.kind.lob_unit, b.kind.gravity);
         log::info!("P{} hits the ball with {} (damage {dmg}, mask {mask:#x})", h + 1, mv.anim);
         (b.owner, b.receiver, b.homing) = (h, o, false);
-        b.p3 = Some(h);
+        b.p3 = Some((h, current));
         if let Some(fh) = self.actor_mut(h) {
             fh.connected = true;
             fh.landed = Some(true);
@@ -719,9 +719,11 @@ impl Fight {
             let power = b.power;
             (b.owner, b.receiver, b.state) = (v, o, 2);
             b.power = 0;
-            let attacker = b.p3.unwrap_or(o);
+            let attacker = b.p3.or_else(|| self.actor(o).map(|f| (o, f.current)));
             let guarding = self.actor(v).is_some_and(|f| f.posture(gd) & posture::GUARDS != 0);
-            self.ball_strike(gd, v, attacker, power, to_sim(q), true);
+            if let Some(attacker) = attacker {
+                self.ball_strike(gd, v, attacker, power, to_sim(q), true);
+            }
             if !guarding {
                 if power >= 100 || b.visual == 9 {
                     b.events.push(BallEvent::Burn(v));
@@ -747,10 +749,10 @@ impl Fight {
     }
 
     /// A ball strike on fighter `v` (the damage pass with the third player struct as the attacker, 0x8004439C):
-    /// `damage` off its health unless it guards (`guardable`), and the reaction of the last hitter's move, from
-    /// the ball's spot.
-    fn ball_strike(&mut self, gd: &GameData, v: usize, attacker: usize, damage: i32, from: Vec3, guardable: bool) {
-        let Some(mv) = self.actor(attacker).map(|f| f.current_move(gd).clone()) else { return };
+    /// `damage` off its health unless it guards (`guardable`), and the reaction of the move the last hitter hit the
+    /// ball with (not the one it plays now: its stance's reaction 0 is alias 0, the intro pose), from the ball's spot.
+    fn ball_strike(&mut self, gd: &GameData, v: usize, (attacker, by): (usize, crate::Current), damage: i32, from: Vec3, guardable: bool) {
+        let Some(mv) = self.actor(attacker).and_then(|f| f.moves(gd, by.bank).moves.get(by.index)).cloned() else { return };
         let Some(fv) = self.actor(v) else { return };
         let victim_posture = fv.posture(gd);
         let to_ball = from - fv.root();
