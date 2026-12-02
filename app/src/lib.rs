@@ -144,6 +144,8 @@ struct Scene {
     /// The step the round ended on (K.O. or time up), until the next round: what an arcade stage's helicopter flies
     /// from (its objects `ko_flight_K`).
     ko: Option<u64>,
+    /// The way K the helicopter goes after this round, picked when the round started.
+    way: Option<u64>,
     /// The floor map's repeat period (m), when the floor follows the fighters.
     floor_period: Option<[f32; 2]>,
     /// The drum's base below the floor (m), its view-space Y scale, drawn before the floor (stages.json `drum_first`).
@@ -889,13 +891,11 @@ impl Scene {
                 }
                 MovingKind::Track { vertices, chain, place } => {
                     // (an arcade stage's helicopter, `ko_flight_K`: neither drawn nor moved until the round is over
-                    // (0x801E2A2C), then the way K the game picked when it set the stage up (0x801E3DE0: the frame
-                    // counter's low bits), from its first key, held on its last)
-                    // shortcut: the way picked by the step the round ended on; upgrade: by the round's start
+                    // (0x801E2A2C), then the way K picked when the round started, from its first key, held on its last)
                     let way = chain.first().and_then(|j| j.name.strip_prefix("ko_flight_")).and_then(|k| k.parse::<u64>().ok());
                     let frame = match (way, self.ko) {
                         (None, _) => frame,
-                        (Some(k), Some(ko)) if k == ko & 3 => (frame - ko).min(chain[0].translations.len().saturating_sub(2) as u64),
+                        (Some(k), Some(ko)) if Some(k) == self.way => (frame - ko).min(chain[0].translations.len().saturating_sub(2) as u64),
                         _ => {
                             r.move_mesh(mesh, &vertices.iter().map(|v| StaticVertex { pos: [0.0; 3], ..*v }).collect::<Vec<_>>());
                             continue;
@@ -1615,6 +1615,7 @@ impl App {
             channels: vec![],
             frame: 0,
             ko: None,
+            way: None,
             sky_base_y: 0.0,
             sky_y_scale: 1.0,
             sky_first: false,
@@ -1703,7 +1704,9 @@ impl App {
                 // shortcut: picked by the pictures' size, the cause (practice's uploads over their texels) not traced;
                 // upgrade: the converter marks what practice's uploads overwrite
                 let blank = |m: &kumite_assets::Mesh| practice && stage == 8 && m.blend > 0 && st.textures.get(m.texture).is_some_and(|t| (t.width, t.height) == (1024, 256));
-                scene.sky = (st.sky.iter()).map(|m| r.sorted_mesh(&conv(m), if blank(m) { &[0, 0, 0] } else { &m.indices }, tex[m.texture].clone()).blended(m.blend)).collect();
+                // (an arcade stage's helicopter, `ko_flight_K`, behind the floor and the stage)
+                let heli = |m: &kumite_assets::Mesh| matches!(&m.motion, Some(kumite_assets::Motion::Track(c)) if c.first().is_some_and(|j| j.name.starts_with("ko_flight_")));
+                scene.sky = (st.sky.iter()).map(|m| r.sorted_mesh(&conv(m), if blank(m) { &[0, 0, 0] } else { &m.indices }, tex[m.texture].clone()).blended(m.blend).first(heli(m))).collect();
                 let moving = |(mesh, m): (usize, &kumite_assets::Mesh)| {
                     let kind = match m.motion.clone()? {
                         kumite_assets::Motion::Spin { pivot, axis, rate, period } => {
@@ -2043,8 +2046,14 @@ impl App {
         };
         let mut thunder = vec![];
         let over = self.fight.as_ref().map(|f| !matches!(f.bout.phase, Phase::Intro | Phase::TeamIntro { .. } | Phase::Call | Phase::Fight));
+        let held = self.fight.as_ref().map_or(0, |f| f.bout.last_pads[0].buttons & 0xF);
         if let Some(s) = self.scene.as_mut().filter(|_| !paused) {
             s.frame += 1;
+            // (the round's set-up, 0x801E3DE0: the first player's attack button held, 1-4 in that order, picks way
+            // 0-3, else the frame counter's low bits: here the stage's steps, the arcade's VSync count from power-on)
+            if over == Some(false) && (s.way.is_none() || s.ko.is_some()) {
+                s.way = Some(if held != 0 { u64::from(held.trailing_zeros()) } else { s.frame & 3 });
+            }
             s.ko = match over {
                 Some(true) => s.ko.or(Some(s.frame)),
                 _ => None,

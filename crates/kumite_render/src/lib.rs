@@ -498,6 +498,9 @@ pub struct StaticMesh {
     /// A sky mesh drawn after the stage's strips, as the PS2 draws an arena's objects after the arena (0x3D10D0
     /// after 0x3DE6C0): its painted shadows do not darken them.
     late: bool,
+    /// A sky mesh drawn before the floor and the stage, without depth: an arcade stage's helicopter, whose own
+    /// ordering table the game links behind the floor's (0x801E2B28: entry 1022).
+    first: bool,
     /// Level (its height under a hundredth of its width): an added one is light cast on a floor, not a lamp, and
     /// does not glow.
     flat: bool,
@@ -518,6 +521,11 @@ impl StaticMesh {
     /// The mesh drawn after the stage's strips (`late`).
     pub fn late(self) -> Self {
         Self { late: true, ..self }
+    }
+
+    /// The mesh drawn before the stage, or not (`first`).
+    pub fn first(self, first: bool) -> Self {
+        Self { first, ..self }
     }
 
     /// Another texture on the mesh (a stage's flame: its next picture).
@@ -1550,6 +1558,7 @@ impl Renderer {
             sorted: None,
             blend: 0,
             late: false,
+            first: false,
             flat: level(vertices),
         }
     }
@@ -1567,6 +1576,7 @@ impl Renderer {
             sorted: Some((positions, tris)),
             blend: 0,
             late: false,
+            first: false,
             flat: level(vertices),
         }
     }
@@ -1863,6 +1873,15 @@ impl Renderer {
                 pass.draw(0..vertices.len() as u32, 0..1);
                 stats.draw_calls += 1;
             }
+            pass.set_pipeline(&pipes.sky_pipeline);
+            for m in sky.iter().filter(|m| m.first) {
+                pass.set_bind_group(1, m.texture.group(smooth), &[]);
+                pass.set_vertex_buffer(0, m.vbuf.slice(..));
+                pass.set_index_buffer(m.ibuf.slice(..), wgpu::IndexFormat::Uint32);
+                pass.draw_indexed(0..m.count, 0, 0..1);
+                stats.draw_calls += 1;
+                stats.triangles += m.count / 3;
+            }
             // the drum goes after the floor without depth (the game's OT 1010 vs 1021), or first on the stage
             // stages.json names; a model with depth after the floor, against its depth
             let drum = if sky_depth { &pipes.sky_depth_pipeline } else { &pipes.sky_pipeline };
@@ -1872,7 +1891,7 @@ impl Renderer {
                 let full = if std::ptr::eq(pipeline, &pipes.static_pipeline) { &pipes.static_z_pipeline } else { pipeline };
                 for (blend, pipeline) in [(0, pipeline), (4, full)] {
                     pass.set_pipeline(pipeline);
-                    for m in meshes.iter().filter(|m| m.blend == blend && !m.late) {
+                    for m in meshes.iter().filter(|m| m.blend == blend && !m.late && !m.first) {
                         pass.set_bind_group(1, m.texture.group(smooth), &[]);
                         pass.set_vertex_buffer(0, m.vbuf.slice(..));
                         pass.set_index_buffer(m.ibuf.slice(..), wgpu::IndexFormat::Uint32);
