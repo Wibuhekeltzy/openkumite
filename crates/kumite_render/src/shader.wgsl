@@ -168,14 +168,17 @@ fn shadow_vertex(pos: vec3<f32>, uv: vec2<f32>, joints: vec4<u32>, weights: vec4
     var o: VsOut;
     o.clip = g.view_proj * vec4(p, 1.0);
     o.uv = uv;
-    o.color = vec4(1.0);
+    // (its height over the floor's plane, for the shadow picture)
+    o.color = vec4(h);
     o.world = p;
     o.normal = vec3(0.0);
     return o;
 }
 
 // Tekken Tag's shadow picture (0x342390): a fighter's silhouette moved along the light onto the floor's plane,
-// seen along the light.
+// seen along the light; each texel the fighter's highest point on that line (`shadow_height`), so a floor lower
+// than it takes the shadow (steps, a lower level) and a face higher (a wall above it, a raised floor nearer the
+// light) does not.
 @vertex
 fn vs_shadow_map(@location(0) pos: vec3<f32>, @location(1) uv: vec2<f32>,
                  @location(2) joints: vec4<u32>, @location(3) weights: vec4<f32>, @location(4) normal: vec3<f32>) -> VsOut {
@@ -200,7 +203,12 @@ fn shadow_picture_at(p: vec3<f32>) -> vec2<f32> {
 
 @fragment
 fn fs_shadow_map(i: VsOut) -> @location(0) vec4<f32> {
-    return vec4(1.0);
+    return vec4((clamp(i.color.x, -0.9, 4.0) + 1.0) / 5.0);
+}
+
+// A shadow picture texel's height (m over the floor's plane; below -1: no fighter there).
+fn shadow_height(v: f32) -> f32 {
+    return select(-1000.0, v * 5.0 - 1.0, v > 0.0);
 }
 
 // The floor drawn again over itself (0x342128: the game draws it with the shadow picture projected along the light),
@@ -210,6 +218,9 @@ fn vs_floor_shadow(@location(0) pos: vec3<f32>, @location(1) uv: vec2<f32>, @loc
                    @location(3) cell: vec4<f32>, @location(4) normal: vec4<f32>) -> VsOut {
     var o = static_vertex(pos, uv, color, cell, normal);
     o.clip.z = o.clip.z - 0.00002 * o.clip.w;
+    // (not Eddy's grass, its levels past the ground: 0x3415D4 lays its cells without 0x341218's shadow flags,
+    // +0x148, read by 0x340E28's shadow pass; the ground under it takes the shadows)
+    if (g.grass_info.w > 0.5 && cell.w > 0.5 && cell.z > 0.5) { o.dropped = 1.0; }
     return o;
 }
 
@@ -217,19 +228,34 @@ fn vs_floor_shadow(@location(0) pos: vec3<f32>, @location(1) uv: vec2<f32>, @loc
 // darkening) under each (ALPHA 0x46: Cd - Cd x As, As the arena's TA1), in the displayed colours.
 @fragment
 fn fs_floor_shadow(i: VsOut) -> @location(0) vec4<f32> {
-    if (i.dropped > 0.0) { discard; }
+    // (a face standing up (a wall) above a step's half metre takes none)
+    let n = cross(dpdx(i.world), dpdy(i.world));
+    let h = i.world.y - g.shadow.z;
+    if (i.dropped > 0.0 || (n.y * n.y < 0.25 * dot(n, n) && h > 0.5)) { discard; }
     let uv = 0.5 + 0.5 * shadow_picture_at(i.world);
-    var f = shadow_at(uv);
+    var f = shadow_at(uv, h);
     if (g.enhance.x > 0.5) {
         // (OpenKumite's soft shadows: the factor averaged over four filtered taps 3 cm apart)
         let d = 0.5 * 0.015 * g.shadow_map.z;
-        f = 0.25 * (shadow_at(uv + vec2(-d, -d)) + shadow_at(uv + vec2(d, -d)) + shadow_at(uv + vec2(-d, d)) + shadow_at(uv + vec2(d, d)));
+        f = 0.25 * (shadow_at(uv + vec2(-d, -d), h) + shadow_at(uv + vec2(d, -d), h) + shadow_at(uv + vec2(-d, d), h) + shadow_at(uv + vec2(d, d), h));
     }
     return vec4(select(srgb_to_linear(vec3(f)), vec3(f), g.gamma.x > 0.5), 1.0);
 }
 
-fn shadow_at(uv: vec2<f32>) -> f32 {
-    let c = textureSample(tex, samp, clamp(uv, vec2(0.0), vec2(1.0)));
+// The darkening at `uv` of a point `h` over the floor's plane: each fighter's where it rises above the point along
+// the light (a picture step, 2 cm, over it), its four texels about `uv` blended as a linear filter blends them.
+fn shadow_at(uv: vec2<f32>, h: f32) -> f32 {
+    let size = vec2<f32>(textureDimensions(tex));
+    let t = clamp(uv, vec2(0.0), vec2(1.0)) * size - 0.5;
+    let w = t - floor(t);
+    var c = vec4(0.0);
+    for (var k = 0; k < 4; k++) {
+        let o = vec2(f32(k & 1), f32(k >> 1u));
+        let at = clamp(vec2<i32>(floor(t) + o), vec2(0), vec2<i32>(size) - 1);
+        let s = textureLoad(tex, at, 0);
+        let above = vec4<f32>(vec4(shadow_height(s.r), shadow_height(s.g), shadow_height(s.b), shadow_height(s.a)) > vec4(h + 0.02));
+        c += mix(1.0 - w.x, w.x, o.x) * mix(1.0 - w.y, w.y, o.y) * above;
+    }
     let a = g.shadow_map.w * f32(all(uv >= vec2(0.0)) && all(uv <= vec2(1.0)));
     return (1.0 - a * c.r) * (1.0 - a * c.g) * (1.0 - a * c.b) * (1.0 - a * c.a);
 }

@@ -140,7 +140,7 @@ fn a_long_shadow_is_not_cut_short() {
         (r.capture().unwrap(), cam.projection(960.0 / 720.0) * cam.view())
     };
     let (lit, view_proj) = shot(None);
-    let (shaded, _) = shot(Some(kumite_render::Shadow { toward: Vec3::new(0.0, 0.2, 0.98), floor: 0.0, colour: Vec3::ZERO, alpha: Some(0.5) }));
+    let (shaded, _) = shot(Some(kumite_render::Shadow { toward: Vec3::new(0.0, 0.2, 0.98), floor: 0.0, colour: Vec3::ZERO, alpha: Some(0.5), around: None }));
     // the screen's row through the floor 7 m out: some of it darkened, once (x 0.5: about 0.42 of its bytes; twice
     // about 0.18), though the gloss lies on the same faces
     let p = view_proj * Vec3::new(0.0, 0.0, -7.0).extend(1.0);

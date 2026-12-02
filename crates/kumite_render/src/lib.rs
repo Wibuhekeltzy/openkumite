@@ -85,6 +85,9 @@ pub struct SkinVertex {
     pub look: [f32; 4],
 }
 
+/// Towards the fighters' light where the stage has none (metres' axes, y up; not normalised).
+pub const DEFAULT_LIGHT: Vec3 = Vec3::new(0.35, 0.8, 0.5);
+
 /// The fighters' shadows (0x8003AFCC): each fighter's shadow mesh moved along the light onto the floor, drawn in
 /// one opaque colour after the stage, before the fighters; or (Tekken Tag's, 0x340E28) the floor under it darkened.
 #[derive(Clone, Copy, Debug)]
@@ -98,6 +101,9 @@ pub struct Shadow {
     /// Tekken Tag's: the floor darkened by this much (0-1, of its displayed colour) once under each fighter's
     /// shadow, however its triangles overlap (the game draws the silhouette into a picture first); None: opaque.
     pub alpha: Option<f32>,
+    /// The two fighters (metres) the shadow picture lies about (the PS2 draws one about each, 0x3424A8); None:
+    /// about what the camera looks at.
+    pub around: Option<[Vec3; 2]>,
 }
 
 /// A stage's light for the fighters (the original's per-stage table 0x80096C78, NCCS): the ambient, the key light's
@@ -868,8 +874,10 @@ impl Renderer {
         let line_attrs = wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x4];
         let line_layout = layout(&[Some(&globals_layout)]);
         let tri = wgpu::PrimitiveTopology::TriangleList;
-        // Tekken Tag's: a fighter a channel (its triangles cover it once, however they overlap), no depth
+        // Tekken Tag's: a fighter a channel (its triangles cover it once, however they overlap: the highest kept), no
+        // depth
         let (shadow_map, shadow_map_group) = shadow_picture(&device, &texture_layout, &sampler_smooth, SHADOW_MAP);
+        let highest = wgpu::BlendComponent { src_factor: wgpu::BlendFactor::One, dst_factor: wgpu::BlendFactor::One, operation: wgpu::BlendOperation::Max };
         let shadow_map_pipelines = [wgpu::ColorWrites::RED, wgpu::ColorWrites::GREEN, wgpu::ColorWrites::BLUE, wgpu::ColorWrites::ALPHA]
             .map(|write_mask| {
                 device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
@@ -883,7 +891,7 @@ impl Renderer {
                         module: &shader,
                         entry_point: Some("fs_shadow_map"),
                         compilation_options: Default::default(),
-                        targets: &[Some(wgpu::ColorTargetState { format: wgpu::TextureFormat::Rgba8Unorm, blend: None, write_mask })],
+                        targets: &[Some(wgpu::ColorTargetState { format: wgpu::TextureFormat::Rgba8Unorm, blend: Some(wgpu::BlendState { color: highest, alpha: highest }), write_mask })],
                     }),
                     multiview_mask: None,
                     cache: None,
@@ -1614,7 +1622,10 @@ impl Renderer {
             self.sort_mesh(m, sky_view_proj, cam.sky_cull);
         }
         // Tekken Tag's shadows: their darkening, when there are some to draw
-        let map_shadow = cam.shadow.filter(|s| s.toward.y > 0.05).and_then(|s| s.alpha);
+        let map_shadow = cam.shadow.filter(|s| s.toward.y > 0.01).and_then(|s| s.alpha);
+        // (its picture about the fighters, reaching its half size past each, as the PS2's one about each fighter)
+        let flat = |v: Vec3| Vec3::new(v.x, 0.0, v.z);
+        let (centre, half) = cam.shadow.and_then(|s| s.around).map_or((cam.target, SHADOW_HALF), |[a, b]| ((a + b) / 2.0, SHADOW_HALF + flat(a - b).length() / 2.0));
         // (Tekken Tag's: in the frame's sRGB bytes, where it has a plain view)
         let gamma = cam.gamma && !self.overlay_format().is_srgb();
         let g = Globals {
@@ -1623,7 +1634,7 @@ impl Renderer {
             floor: cam.floor.to_cols_array_2d(),
             hit_colour: cam.hit_light.map_or([0.0; 4], |(c, _)| [c[0], c[1], c[2], 0.0]),
             hit_pos: cam.hit_light.map_or([0.0; 4], |(_, p)| [p.x, p.y, p.z, 1.0]),
-            light_dir: cam.light.map_or(Vec3::new(0.35, 0.8, 0.5), |l| l.toward).normalize().extend(0.0).to_array(),
+            light_dir: cam.light.map_or(DEFAULT_LIGHT, |l| l.toward).normalize().extend(0.0).to_array(),
             floor_clip: cam.floor_clip.unwrap_or([0.0; 4]),
             eye: cam.eye.extend(1.0).to_array(),
             forward: (cam.target - cam.eye).normalize_or_zero().extend(0.0).to_array(),
@@ -1634,8 +1645,8 @@ impl Renderer {
             ambient: cam.light.map_or([0.0; 4], |l| l.ambient.extend(0.0).to_array()),
             material: cam.light.map_or([0.0; 4], |l| l.material.extend(0.0).to_array()),
             fill: cam.light.map_or([0.0; 4], |l| l.fill.extend(0.0).to_array()),
-            shadow: cam.shadow.filter(|s| s.toward.y > 0.05).map_or([0.0; 4], |s| [s.toward.x / s.toward.y, s.toward.z / s.toward.y, s.floor, 1.0]),
-            shadow_map: map_shadow.map_or([0.0; 4], |a| [cam.target.x, cam.target.z, 1.0 / SHADOW_HALF, a]),
+            shadow: cam.shadow.filter(|s| s.toward.y > 0.01).map_or([0.0; 4], |s| [s.toward.x / s.toward.y, s.toward.z / s.toward.y, s.floor, 1.0]),
+            shadow_map: map_shadow.map_or([0.0; 4], |a| [centre.x, centre.z, 1.0 / half, a]),
             floor_levels: cam.floor_levels.map_or([0.0; 4], |l| l.limits),
             floor_cell: cam.floor_levels.map_or([0.0; 4], |l| [l.half[0], l.half[1], 1.0, l.reach]),
             floor_window: cam.floor_levels.map_or([0.0; 4], |l| [l.window[0], l.window[1], l.cell[0], l.cell[1]]),
@@ -1979,18 +1990,8 @@ impl Renderer {
         {
             let mut pass = begin(&mut enc, pass_desc("characters", false));
             pass.set_bind_group(0, &self.globals_group, &[]);
-            // the shadows first, on the floor under the fighters
-            if map_shadow.is_some() {
-                // Tekken Tag's: the floor darkened under the shadow picture
-                pass.set_pipeline(&pipes.floor_shadow_pipeline);
-                pass.set_bind_group(1, &self.shadow_map_group, &[]);
-                for m in statics {
-                    pass.set_vertex_buffer(0, m.vbuf.slice(..));
-                    pass.set_index_buffer(m.ibuf.slice(..), wgpu::IndexFormat::Uint32);
-                    pass.draw_indexed(0..m.count, 0, 0..1);
-                    stats.draw_calls += 1;
-                }
-            } else if cam.shadow.is_some_and(|s| s.toward.y > 0.05) {
+            // the shadows first, on the floor under the fighters (Tekken Tag's after them, below)
+            if map_shadow.is_none() && cam.shadow.is_some_and(|s| s.toward.y > 0.01) {
                 pass.set_pipeline(&pipes.shadow_pipeline);
                 for m in models {
                     let Some((vbuf, ibuf, count)) = &m.shadow else { continue };
@@ -2010,6 +2011,18 @@ impl Renderer {
                 stats.draw_calls += 1;
             }
             draw_skinned(&mut pass, &front, &mut stats);
+            // Tekken Tag's: the floor darkened under the shadow picture, after the fighters: its depth, a hair nearer
+            // than the floor's, would hide their feet where they meet it
+            if map_shadow.is_some() {
+                pass.set_pipeline(&pipes.floor_shadow_pipeline);
+                pass.set_bind_group(1, &self.shadow_map_group, &[]);
+                for m in statics {
+                    pass.set_vertex_buffer(0, m.vbuf.slice(..));
+                    pass.set_index_buffer(m.ibuf.slice(..), wgpu::IndexFormat::Uint32);
+                    pass.draw_indexed(0..m.count, 0, 0..1);
+                    stats.draw_calls += 1;
+                }
+            }
             if let (false, Some(white)) = (flat_bufs.is_empty(), self.white.as_ref()) {
                 pass.set_bind_group(1, &white.bind_group, &[]);
                 for (pipe, buf, n) in &flat_bufs {

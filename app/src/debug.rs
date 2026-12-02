@@ -106,6 +106,8 @@ pub struct Debug {
     pub draw_attack: bool,
     pub draw_skeleton: bool,
     pub draw_samples: bool,
+    /// The fighters' shadows not drawn (`--shot` with `--no-shadows`: the shadow test's reference picture).
+    pub no_shadows: bool,
     pub p2_mode: P2Mode,
     pub free_cam: Option<FreeCam>,
     /// P1 pads being recorded.
@@ -169,6 +171,7 @@ impl Debug {
             draw_attack: false,
             draw_skeleton: false,
             draw_samples: false,
+            no_shadows: false,
             p2_mode: P2Mode::Idle,
             free_cam: None,
             recording: None,
