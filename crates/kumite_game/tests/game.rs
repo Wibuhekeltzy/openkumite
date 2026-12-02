@@ -1557,6 +1557,36 @@ fn gun_jacks_intro_hum_loops_until_keyed_off() {
     assert!(heard.iter().filter(|(_, s)| s.file.ends_with("sys/05.wav")).all(|(_, s)| s.voice == Some(8)), "{heard:?}");
 }
 
+/// Gun Jack struck rings as metal whoever strikes him (0x80041B70 keys on the victim's row): a Tekken 2 fighter's hit
+/// too, as Paul's (sound.json `impact_rules.metal`), not that fighter's own flesh impact (#412; Tekken 2 rings its own
+/// Jacks the same way, 0x80073430).
+#[test]
+fn gun_jack_rings_as_metal_under_a_tekken_2_fighters_hit() {
+    let Some(a) = assets() else { return };
+    if a.character(900).is_err() {
+        return eprintln!("the Tekken 2 pack is not there: skipped");
+    }
+    let sound = kumite_game::sound::SoundData::load(&a).unwrap();
+    // (the system sounds the hit plays: the impact)
+    let impact = |attacker: usize, bank: &str, row: usize| {
+        let mut b = bout(&a, [attacker, 207], [None, None], false);
+        b.game.fight.fighters[1].guard_input = false;
+        let mut last = kumite_game::sound::SoundState::default();
+        let mut heard = Vec::new();
+        for pad in parse_script("n*300,f*25,d/f+2,n*60").unwrap() {
+            b.step([pad, Pad::default()]);
+            let s = sound.step(&b, &mut last, [bank, "m207"], [row, 17]);
+            if b.game.fight.hits.iter().any(|h| h.victim == 1 && !h.blocked) {
+                heard.extend(s.into_iter().map(|s| s.file).filter(|f| f.parent().is_some_and(|p| p.ends_with("sys") || p.ends_with(bank))));
+            }
+        }
+        heard
+    };
+    let (paul, kazuya) = (impact(MODEL_71, "m071", 0), impact(900, "m900", 23));
+    let ring = |h: &[std::path::PathBuf]| h.iter().filter(|f| f.parent().is_some_and(|p| p.ends_with("sys"))).cloned().collect::<Vec<_>>();
+    assert!(!ring(&paul).is_empty() && ring(&kazuya) == ring(&paul), "Paul's hit: {paul:?}, Kazuya's: {kazuya:?}");
+}
+
 /// No hit leaves the victim stuck: every damaging move of two characters lands on a walking opponent, who must
 /// get back to its own moves (getting up when it tries to) instead of looping in a reaction - transition 0x1A
 /// continues a self-cancelling reaction at the next frame rather than restarting it (0x80030424).

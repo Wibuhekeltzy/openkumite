@@ -899,7 +899,9 @@ impl SoundData {
                     }
                 } else if let Some((arm, leg)) = self.struck.get(row_v).and_then(|x| *x) {
                     out.extend(self.sound_of(if limb < 0xB { arm } else { leg }, banks[v], row_v).map(|s| s.of_player(v)));
-                } else if system.is_none() && Some(row_v) == self.metal_row {
+                } else if Some(row_v) == self.metal_row {
+                    // (the victim's: a Tekken 2 fighter's strike on Gun Jack rings too, as its own game's on its Jacks,
+                    // 0x80073430)
                     let (vd, metal) = (attack_damage(fv.current_move(data)), &self.impacts.metal);
                     play(&mut out, index(if damage < 7 || vd < 0x10 { metal.light } else { metal.ring[usize::from(frame & 3 == 0)] }), v, row_v);
                 } else if wooden {
