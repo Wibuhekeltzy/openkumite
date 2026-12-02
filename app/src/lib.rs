@@ -5383,7 +5383,7 @@ impl App {
                 };
                 let it = &d.team_intro;
                 info.intro = Some((it.text.clone(), it.font, it.colour, it.x, it.y));
-                info.team = Some([0, 1].map(|k| (t.teams[k].members.len(), t.teams[k].current, t.just_lost == Some(k))));
+                info.team = Some([0, 1].map(|k| (t.teams[k].members.len(), t.teams[k].current)));
             }
         }
     }

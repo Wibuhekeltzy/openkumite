@@ -201,8 +201,6 @@ pub struct TeamBattle {
     /// The side whose member came in last (its stage and music).
     pub incoming: usize,
     pub difficulty: usize,
-    /// The side that just lost a member (its icon blinks).
-    pub just_lost: Option<usize>,
 }
 
 /// A mode's run: what it keeps between fights.
@@ -244,7 +242,7 @@ impl Run {
     }
 
     pub fn team(teams: [Team; 2], difficulty: usize) -> Self {
-        let t = TeamBattle { teams, fight: 0, log: Vec::new(), incoming: 1, difficulty, just_lost: None };
+        let t = TeamBattle { teams, fight: 0, log: Vec::new(), incoming: 1, difficulty };
         Self { kind: Kind::Team(t), frames: 0, start_health: [None; 2] }
     }
 
@@ -419,7 +417,6 @@ impl Run {
                     t.teams[l].current += 1;
                     t.incoming = l;
                 }
-                t.just_lost = winner.map(|w| 1 - w);
                 if t.teams.iter().all(|team| team.current < team.members.len()) {
                     return Next::Fight;
                 }
@@ -940,7 +937,7 @@ mod tests {
     /// step at frame 43, the text's right edge at x 6 at 51 (3143), at its place (275) with the box at 73 (3165).
     #[test]
     fn the_team_banner_slides_in_as_on_the_ps1() {
-        let run = TeamBattle { teams: [Team::default(), Team::default()], fight: 1, log: vec![Some(1)], incoming: 1, difficulty: 0, just_lost: None };
+        let run = TeamBattle { teams: [Team::default(), Team::default()], fight: 1, log: vec![Some(1)], incoming: 1, difficulty: 0 };
         let mut r = Results { kind: ResultKind::Team { run }, frame: 0, step: 0, fade: 0, leaving: false, data: Value::Null };
         let mut at = std::collections::BTreeMap::new();
         for _ in 0..80 {
@@ -963,7 +960,7 @@ mod tests {
             return;
         }
         let roster = Roster::load(&gd);
-        let run = TeamBattle { teams: [Team::default(), Team::default()], fight: 1, log: vec![Some(1)], incoming: 1, difficulty: 0, just_lost: None };
+        let run = TeamBattle { teams: [Team::default(), Team::default()], fight: 1, log: vec![Some(1)], incoming: 1, difficulty: 0 };
         let results = || Results { kind: ResultKind::Team { run: run.clone() }, frame: 0, step: 0, fade: 0, leaving: false, data: Value::Null };
         let mut r = results();
         while r.tick() != ResultEvent::Banner {}
