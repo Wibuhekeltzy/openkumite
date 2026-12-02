@@ -2416,7 +2416,13 @@ pub fn volumes(body: &Body, pose: &[Mat4], place: Mat4) -> BodyVolumes {
     };
     // Tekken Tag's fire and mist start at the drawn node 13 on the head (player +0x1770 = +0xDB0 + 13 * 0xC0, 0x3A4EE8).
     let head = if body.bones.is_empty() { None } else { body.character.nodes.iter().position(|n| n.name == "node_13") };
-    BodyVolumes { hurt: make(&body.hurt), push: make(&body.push), bones, slots: [slot(head.unwrap_or(body.chest)), slot(body.pelvis)], joints: Vec::new(), head: None, arm: 0 }
+    // (Tekken 3's joint slots as drawn, where a body without the PS1's (a Tekken 2 fighter's) burns: y down, z negated)
+    let joints = if body.bones.is_empty() {
+        body.slots.iter().filter_map(|&n| pose.get(n)).map(|m| (place.transform_point3(m.w_axis.truncate()) * UNITS).round()).map(|p| [p.x as i32, -p.y as i32, -p.z as i32]).collect()
+    } else {
+        Vec::new()
+    };
+    BodyVolumes { hurt: make(&body.hurt), push: make(&body.push), bones, slots: [slot(head.unwrap_or(body.chest)), slot(body.pelvis)], joints, head: None, arm: 0 }
 }
 
 /// A turn's float entry as the game's 4096 = 1 (0x34ED90: times 4096, truncated; a float a hair off a whole number,

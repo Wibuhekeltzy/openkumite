@@ -32,6 +32,9 @@ pub struct Seen {
     gas_frames: usize,
     gas_most: usize,
     burn_frames: usize,
+    /// The struck one's burns (object 0xB) burning on it: on its body (within 0.4 m of a hurt sphere's centre), elsewhere.
+    burns_on: usize,
+    burns_off: usize,
 }
 
 /// Gon (P1) plays `script` against an idle Paul standing `gap` units apart (the fight starts them 2000 apart).
@@ -41,7 +44,12 @@ fn gon(a: &Assets, script: &str, gap: f32) -> Seen {
 
 /// Model `model` (P1) plays `script` against an idle Paul standing `gap` units apart.
 fn duel(a: &Assets, model: usize, script: &str, gap: f32) -> Seen {
-    let mut g = Game::load(a, [model, PAUL]).unwrap();
+    duel_with(a, [model, PAUL], script, gap)
+}
+
+/// `models[0]` (P1) plays `script` against an idle `models[1]` standing `gap` units apart.
+fn duel_with(a: &Assets, [model, victim]: [usize; 2], script: &str, gap: f32) -> Seen {
+    let mut g = Game::load(a, [model, victim]).unwrap();
     let mut vfx = Vfx::new(a);
     let fx = vfx.data.clone().expect("effects.json");
     g.fight.fighters[1].guard_input = false;
@@ -58,6 +66,11 @@ fn duel(a: &Assets, model: usize, script: &str, gap: f32) -> Seen {
         let fire = |p: &&Sprite| p.blend == Blend::Add && (fx.fire.cells.contains(&p.cell) || fx.fire_end.cells.contains(&p.cell));
         s.burn_frames += usize::from(drawn.iter().filter(fire).any(|p| p.pos.distance(victim) < 1.0));
         let f = &g.fight;
+        let body = g.spheres()[1].hurt.clone();
+        for o in f.objects.list.iter().filter(|o| matches!(o.kind, Kind::Burn { victim: 1, .. }) && o.state == 1) {
+            let at = glam::Vec3::new(o.at[0] as f32, -o.at[1] as f32, -o.at[2] as f32);
+            *(if body.iter().any(|h| h.centre.distance(at) < 400.0) { &mut s.burns_on } else { &mut s.burns_off }) += 1;
+        }
         s.objects = s.objects.max(f.objects.list.len());
         for o in f.objects.list.iter().filter(|o| matches!(o.kind, Kind::Fire | Kind::Breath)) {
             s.reach = s.reach.max((o.pos - f.fighters[0].root()).length());
@@ -95,6 +108,18 @@ fn true_ogres_breath_strikes() {
     assert!(near.objects > 10 && near.hits.first().is_some_and(|h| h.2 == BREATH && h.1 > 0 && h.0 >= 57), "{near:?}");
     let far = duel(&a, TRUE_OGRE, "1+2,n*160", 8000.0);
     assert!(far.hits.is_empty() && far.reach > 2000.0, "{far:?}");
+}
+
+/// True Ogre's breath sets a Tekken 2 fighter (Jun) burning on her bones, as it does Paul, not at the stage's centre
+/// (#425: a body without Tekken 3's joint slots had no joints, its burns stayed at the origin).
+#[test]
+fn true_ogres_breath_burns_a_tekken_2_fighter_on_her_bones() {
+    let Some(a) = assets() else { return };
+    if a.character(938).is_err() {
+        return eprintln!("skipping: no Tekken 2 pack");
+    }
+    let s = duel_with(&a, [TRUE_OGRE, 938], "1+2,n*160", 2000.0);
+    assert!(s.hits.first().is_some_and(|h| h.2 == BREATH) && s.burns_on > 0 && s.burns_off == 0, "{s:?}");
 }
 
 /// b+4: Gon turns his back, the gas's puffs come out at Paul and strike him close by; 2.5 m off, nothing.

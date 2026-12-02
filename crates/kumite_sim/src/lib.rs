@@ -4987,7 +4987,8 @@ pub(crate) fn step_objects(objects: &mut objects::Objects, gd: &GameData, fighte
         // (Tekken 3's burns and glows on the fighter: where its joints are this frame)
         if t3 && (mask != 0 || objects.list.iter().any(|o| matches!(o.kind, objects::Kind::Burn { victim, .. } if victim == i))) {
             objects.joints.resize(fighters.len(), Vec::new());
-            objects.joints[i] = anims.get(i).and_then(|a| a.volumes(f, gd)).map(|v| v.joints).unwrap_or_default();
+            // (a body without the PS1's joint slots, a Tekken 2 fighter's: its drawn joints, the pose shown last frame)
+            objects.joints[i] = anims.get(i).and_then(|a| a.volumes(f, gd)).map_or_else(|| bodies.get(i).map(|b| b.joints.clone()).unwrap_or_default(), |v| v.joints);
         }
         let (Some(byte), Some(&body), Some(anim)) = (byte.filter(|_| !f.inactive), bodies.get(i), anims.get(i)) else { continue };
         let key = (mv.active[0]..=mv.active[1]).contains(&f.frame).then_some((f.current.index, f.frame));
