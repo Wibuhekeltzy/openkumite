@@ -2922,6 +2922,27 @@ fn a_tekken_2_tail_swings_through_the_ko_replay() {
     assert!(replayed > 100 && held[0] == 0, "the tail held off its clip in the replay ({held:?} of {replayed})");
 }
 
+/// Tekken 2's P.Jack (model 922): his flight win pose (slot 0x19B, Tekken 3's 0xD67) raises the dust at his feet as he
+/// takes off, Tekken 2's timed property op 5 at bones 14 and 17 every 10 frames from frame 155 (#413: the win poses
+/// kept none of their properties; ok_tekken2_converter INSTALL 15).
+#[test]
+fn p_jacks_flight_win_pose_raises_dust_at_his_feet() {
+    let Some(a) = assets() else { return };
+    let Ok(mut g) = Game::load(&a, [922, MODEL_71]) else { return eprintln!("the Tekken 2 pack is not there: skipped") };
+    let data = Vfx::new(&a).data.expect("effects.json");
+    let mut v = Vfx::new(&a);
+    assert!(g.fight.fighters[0].play_alias(kumite_game::bout::WIN_POSES[0]));
+    let mut puffs = Vec::new();
+    for f in 1..=240 {
+        g.step([Pad::default(); 2]);
+        v.step(&g);
+        if v.slots.iter().flatten().any(|s| s.age == 1 && *s.strip.cells == *data.dust.cells) {
+            puffs.push(f);
+        }
+    }
+    assert!(puffs.len() >= 8 && puffs.iter().all(|&f| f >= 150), "the dust's frames: {puffs:?}");
+}
+
 /// Nina's f+1+2 knocks Paul back into common_189, an airborne state with a jump window (1..33) and no ground impact of
 /// its own: its last frame lands with the juggle landing's dust (0x8004033C -> 0x80040880), as the PS1 does
 /// (PCSX-Redux: 0x8004AC84 on P2's reaction frame 33).
