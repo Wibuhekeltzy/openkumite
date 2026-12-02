@@ -2917,6 +2917,38 @@ fn a_knockback_raises_dust_where_it_lands() {
     assert_eq!(dust, Some(("common_189".to_string(), 33, 1)), "the knockback lands with dust and the landing sound");
 }
 
+/// The Tekken 2 fighters' b / n / f+3+4 (#424): Tekken 2's shared list has them under cond 0x35 (+0xBC == 0, a
+/// timer that is 0 but after a few moves), which the install had left out, so they played other moves. Jun's three
+/// are one Tekken 2 move (they were her 4); P.Jack's n+3+4 is the Giant Foot Stomp, unblockable, its 3+4, 3+4
+/// going on into the next two (60 each).
+#[test]
+fn extra_fighters_3_4_plays_their_tekken_2_move() {
+    let Some(a) = assets() else { return };
+    if !a.root.join("gamedata/movesets/moveset_t2_pjack.json").exists() {
+        return eprintln!("the Tekken 2 pack is not there: skipped");
+    }
+    // the moves the script went through: (anim, damage, attack level)
+    let play = |model: usize, script: &str| {
+        let mut g = load_vs_dummy(&a, [model, MODEL_71]);
+        let mut seen: Vec<(String, i32, u32)> = Vec::new();
+        for pad in parse_script(script).unwrap() {
+            g.step([pad, Pad::default()]);
+            let m = g.fight.fighters[0].current_move(&g.fight.data);
+            if seen.last().is_none_or(|s| s.0 != m.anim) {
+                seen.push((m.anim.clone(), m.damage, m.attack_mask.level));
+            }
+        }
+        seen.into_iter().skip(1).collect::<Vec<_>>()
+    };
+    let jun: Vec<_> = ["b", "n", "f"].map(|d| play(938, &format!("n*20,{d}+3+4,n*20")).first().cloned()).into();
+    // (Tekken 2's move 208; it had been her 4, t2m_118)
+    assert!(jun.iter().all(|m| m.as_ref().is_some_and(|m| m.0 == "t2m_126")), "Jun's b / n / f+3+4: {jun:?}");
+    let stomps = play(922, "n*20,3+4,n*70,3+4,n*28,3+4,n*90");
+    let anims: std::collections::BTreeSet<_> = stomps.iter().take(3).map(|m| m.0.as_str()).collect();
+    assert!(anims.len() == 3 && anims.iter().all(|a| a.starts_with("t2m_")), "P.Jack's three stomps: {stomps:?}");
+    assert!(stomps.iter().take(3).all(|m| (m.1, m.2) == (60, 6)), "P.Jack's stomps: 60, unblockable: {stomps:?}");
+}
+
 /// Angel and Alex play Devil's and Roger's Tekken 2 moves (#378: one set on the disc, its character gates testing the
 /// select slot, 0x800949B8; Angel had 86 of Devil's 103, Alex 116 of Roger's 118): the same moves and commands, only
 /// their voices, strike paths and throw victims their own.
