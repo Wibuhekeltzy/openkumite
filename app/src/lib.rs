@@ -551,6 +551,10 @@ impl Fight {
         }
         // (0x34D258 moves them each drawn frame, the K.O. replay's too: its poses are shown while the fight stands)
         let frame = self.cutscene.as_ref().map_or(self.bout.frames, |c| c.scene.game.fight.frame);
+        // (Tekken 2's chains and wings on that clock too: the fight's frame stands through the replay, #437)
+        if let (Some(s), Some(body)) = (self.secondary.borrow_mut().get_mut(i), game.bodies.get(i)) {
+            s.apply(&body.character, game.shown_clip(i), frame, pose);
+        }
         if let (Some(c), Some(body)) = (cloth.get_mut(i), game.bodies.get(i)) {
             c.apply(&body.character, frame, place, pose);
         }
@@ -6298,9 +6302,6 @@ impl App {
                 };
                 for (i, model) in gpu_models.iter().enumerate() {
                     let (mut pose, mut place) = game.pose(i);
-                    if i < 2 {
-                        fight.secondary.borrow_mut()[i].apply(&game.bodies[i].character, game.shown_clip(i), game.fight.frame, &mut pose);
-                    }
                     fight.sway(i, &mut pose, place);
                     if !game.visible[i] || ranking.is_some() {
                         // not drawn (the win pose shows the winner only, the loser shot the loser)

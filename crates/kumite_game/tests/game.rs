@@ -2857,6 +2857,41 @@ fn a_tekken_2_tail_stays_on_the_hips_over_a_clip_change() {
     }
 }
 
+/// Tekken 2's Roger (model 944): through the K.O. replay his tail swings with the replay's clips, not held where the
+/// fight left it (#437: the app's go-over between clips ran on the fight's frame, which stands from the K.O. on, so
+/// one started by the K.O. never ended). The go-over runs on the bout's frames, the clock the swaying nodes take.
+#[test]
+fn a_tekken_2_tail_swings_through_the_ko_replay() {
+    let Some(a) = assets() else { return };
+    let Ok(g) = Game::load(&a, [944, MODEL_71]) else { return eprintln!("the Tekken 2 pack is not there: skipped") };
+    let tail = g.bodies[0].character.nodes.iter().position(|n| n.name == "chain0_0").unwrap();
+    let mut b = bout(&a, [944, MODEL_71], [Some((2, 9)), Some((2, 9))], false);
+    // (each clock's blend: the bout's frames, the fight's; the frames past a go-over the tail is held off its clip)
+    let mut blends = [kumite_game::SecondaryBlend::default(), kumite_game::SecondaryBlend::default()];
+    let (mut held, mut replayed, mut since) = ([0; 2], 0, 0);
+    let mut clip = None;
+    for _ in 0..60 * 60 * 20 {
+        b.step([Pad::default(); 2]);
+        let shown = b.game.shown_clip(0);
+        since = if shown == clip { since + 1 } else { 0 };
+        clip = shown;
+        let (raw, _) = b.game.pose(0);
+        for (k, clock) in [b.frames, b.game.fight.frame].into_iter().enumerate() {
+            let mut p = raw.clone();
+            blends[k].apply(&b.game.bodies[0].character, shown, clock, &mut p);
+            if matches!(b.phase, Phase::Replay { .. }) && since > kumite_game::SECONDARY_BLEND {
+                held[k] += usize::from(p[tail].w_axis.distance(raw[tail].w_axis) > 0.01);
+            }
+        }
+        replayed += usize::from(matches!(b.phase, Phase::Replay { .. }));
+        if replayed > 0 && matches!(b.phase, Phase::Result { .. }) {
+            break;
+        }
+    }
+    eprintln!("replay frames {replayed}, held off its clip: bout's clock {}, fight's {}", held[0], held[1]);
+    assert!(replayed > 100 && held[0] == 0, "the tail held off its clip in the replay ({held:?} of {replayed})");
+}
+
 /// Nina's f+1+2 knocks Paul back into common_189, an airborne state with a jump window (1..33) and no ground impact of
 /// its own: its last frame lands with the juggle landing's dust (0x8004033C -> 0x80040880), as the PS1 does
 /// (PCSX-Redux: 0x8004AC84 on P2's reaction frame 33).
