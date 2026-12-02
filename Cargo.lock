@@ -3927,7 +3927,7 @@ dependencies = [
 [[package]]
 name = "ok_tekken2_converter"
 version = "0.3.0"
-source = "git+https://github.com/openkumite/ok_tekken2_converter?branch=main#de6ac0a72aa59ea0dfcbd0eed82f8f12dd9d5fdc"
+source = "git+https://github.com/openkumite/ok_tekken2_converter?branch=main#fdb0a9650a8af600f06caf402763c2d9942be3b8"
 dependencies = [
  "anyhow",
  "image",

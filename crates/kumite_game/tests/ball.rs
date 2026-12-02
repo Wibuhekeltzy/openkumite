@@ -280,6 +280,28 @@ fn a_struck_fighter_takes_the_hitters_reaction_not_an_intro_pose() {
     }
 }
 
+/// The Tekken 2 fighters' backdash leaps back in Ball as Tekken 3's does (#401): Ball's back-step push (0x800B068C)
+/// goes by the backdash's alias, which the Tekken 2 install had given a new number (Jun went 638 back in 10 frames,
+/// Tekken 3's fighters about 1280).
+#[test]
+fn tekken_2_fighters_backdash_in_ball_as_tekken_3s() {
+    let Some(a) = assets() else { return };
+    if !a.root.join("gamedata/movesets/moveset_t2_jun.json").exists() {
+        return eprintln!("the Tekken 2 pack is not there: skipped");
+    }
+    // walked up to the middle, then b, n, b: how far back in its first 10 frames
+    let back = |model: usize| {
+        let mut x = Vec::new();
+        ball_match(&a, [model, JIN], 1, "n*120,f*80,b,n,b*20", "", 210, |_, b| x.push(b.game.fight.fighters[0].root().x));
+        x[199] - x[209]
+    };
+    let t3 = back(71);
+    for model in [938, 922] {
+        let d = back(model);
+        assert!(d > 0.9 * t3, "model {model}: {d} back, Tekken 3's {t3}");
+    }
+}
+
 /// Ball 2 ON 2's rules (OpenKumite's own; [`ball_doubles::rules`]) in Tekken 3: Gon and model 83 against Jin and model 71.
 #[test]
 fn ball_2_on_2_only_the_ball_hurts_and_a_side_falls_together() {
