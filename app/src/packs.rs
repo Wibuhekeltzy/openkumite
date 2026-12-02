@@ -439,9 +439,13 @@ mod tests {
         assert_eq!(ttt_layers(&root, &State::of(&root, Game::Ttt)), vec![dir(Part::Arcade, &root).join(kumite_packs::ASSETS)]);
         let hidden = kumite_assets::Stage::load(&dir(Part::Arcade, &root).join("assets/arcade/hidden.glb")).unwrap();
         assert!(hidden.sky_model && !hidden.meshes.is_empty() && hidden.sky_picture.is_none(), "the hidden arena");
+        assert_eq!(hidden.floor_patch, Some([2.5, 10.0]), "the hidden arena's floor");
         for n in 0..13 {
             let stage = kumite_assets::Stage::load(&dir(Part::Arcade, &root).join(format!("assets/arcade/stage_{n:02}.glb"))).unwrap();
             assert!(stage.sky_model && stage.sky_cull && !stage.sky.is_empty() && !stage.meshes.is_empty() && stage.floor_period == Some([25.0, 25.0]), "stage {n}");
+            // the floor only on the 10 x 10 tiles round the fighters' midpoint, as the game draws it (0x801AA9C0): King's
+            // ring ends at its ropes, not a floor on for ever beyond them
+            assert_eq!(stage.floor_patch, Some([2.5, 10.0]), "stage {n}: the floor's extent");
             // (its sky's panorama: the seventh stage has none)
             assert_eq!(stage.sky_picture.is_some(), n != 6, "stage {n}");
             // what moves: the carousel, the helicopter's rotors, the torches' flame (16 pictures)
