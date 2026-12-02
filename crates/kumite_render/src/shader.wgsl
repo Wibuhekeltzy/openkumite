@@ -464,6 +464,13 @@ fn vs_sky(@location(0) pos: vec3<f32>, @location(1) uv: vec2<f32>, @location(2) 
     o.clip = g.sky_view_proj * vec4(pos, 1.0);
     // (a unit drum around the eye: w is the depth, its height not changing it; y times it keeps a row at one height)
     if (g.sky_eye.w > 0.5) { o.clip = g.sky_view_proj * vec4(pos.x, pos.y * o.clip.w, pos.z, 1.0); }
+    // (an arcade scene's ground, 5 cm under the floor, drawn over it: its depth where the eye's ray to it crosses a
+    // centimetre over the floor)
+    let e = g.sky_eye.xyz;
+    if (g.gamma.y > 0.5 && pos.y < 0.0 && pos.y > -0.06 && e.y > 0.01) {
+        let r = g.sky_view_proj * vec4(e + (pos - e) * (e.y - 0.01) / (e.y - pos.y), 1.0);
+        o.clip.z = r.z / r.w * o.clip.w;
+    }
     o.dropped = select(0.0, 1.0, cut_near(o.clip.w, cell));
     o.uv = env_uv(uv, normal, pos, g.sky_eye.xyz);
     o.fog = fog_of(normal, o.clip.w);
@@ -478,7 +485,8 @@ fn fs_unlit(i: VsOut) -> @location(0) vec4<f32> {
     if (i.dropped > 0.0) { discard; }
     let t = texel(i.uv);
     let a = cut(t.a);
-    return vec4(mix(t.rgb * i.color.rgb, g.fog_colour.rgb, i.fog), a);
+    let rgb = select(t.rgb * i.color.rgb, srgb_to_linear(linear_to_srgb(t.rgb) * i.color.rgb), g.gamma.y > 0.5);
+    return vec4(mix(rgb, g.fog_colour.rgb, i.fog), a);
 }
 
 // Stage meshes: unlit, cut to the floor patch when one is set.

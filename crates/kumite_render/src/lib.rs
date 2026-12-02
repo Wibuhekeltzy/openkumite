@@ -165,6 +165,10 @@ pub struct Camera {
     /// the deck) and the model the fighters behind it. The arcade game sorts its faces instead, and so do the
     /// original's drums here; sorted by triangle, a model's large faces come out in the wrong order.
     pub sky_depth: bool,
+    /// The drum is an arcade stage's scene, which the arcade draws after its floor (OT 1010, the floor's tiles 1018 to
+    /// 1021, 0x801D8FD0 / 0x801A96DC): its faces on the floor's level (the ground, 5 cm under it) over the floor, and
+    /// its colours scaling its texels' bytes, 128 = 1, as the GPU does.
+    pub sky_scene: bool,
     /// The drum's rows kept straight across the screen, as a panorama drawn in screen space (Tekken 2's, 0x80084560):
     /// a vertex's height over its depth, not over its distance (a drum of unit radius around the eye).
     pub sky_rows: bool,
@@ -244,6 +248,7 @@ impl Camera {
             sky_first: false,
             sky_cull: true,
             sky_depth: false,
+            sky_scene: false,
             sky_rows: false,
             background: None,
             floor: Mat4::IDENTITY,
@@ -314,7 +319,7 @@ struct Globals {
     // Tekken Tag's arena fog: its colour (linear), the coefficient's line (w = 1 when on)
     fog_colour: [f32; 4],
     fog_line: [f32; 4],
-    // x 1: the 3D pass on the frame's sRGB bytes (Camera::gamma)
+    // x 1: the 3D pass on the frame's sRGB bytes (Camera::gamma); y 1: an arcade scene (Camera::sky_scene)
     gamma: [f32; 4],
     // Eddy's grass: the first corner (x, z), a cell (x, z); corners a row, rows, the lattice's height (m), 1 when on;
     // each corner's move (m)
@@ -1684,7 +1689,7 @@ impl Renderer {
                 };
                 [lin(c[0]), lin(c[1]), lin(c[2]), 1.0]
             }),
-            gamma: [f32::from(u8::from(gamma)), 0.0, 0.0, 0.0],
+            gamma: [f32::from(u8::from(gamma)), f32::from(u8::from(cam.sky_scene)), 0.0, 0.0],
             grass_grid: cam.grass.map_or([0.0; 4], |l| [l.first[0], l.first[1], l.cell[0], l.cell[1]]),
             grass_info: cam.grass.map_or([0.0; 4], |l| [l.row as f32, l.rows as f32, l.size, 1.0]),
             grass: cam.grass.map_or([[0.0; 4]; GRASS], |l| l.moves),

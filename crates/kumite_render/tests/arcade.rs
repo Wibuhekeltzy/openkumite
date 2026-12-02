@@ -22,3 +22,22 @@ fn the_floor_hides_the_model_under_it() {
     let p = &img.rgba[((img.height / 2 * img.width + img.width / 2) * 4) as usize..][..4];
     assert!(p[1] > p[0], "the wall over the floor: {p:?}");
 }
+
+/// The arcade draws its scene after its floor: the model's ground, 5 cm under the floor, shows over it (the
+/// schoolyard's beyond 10 m), with the tower still hidden; its colours scale the texels' bytes (128 = 1).
+#[test]
+fn the_scenes_ground_shows_over_the_floor() {
+    let Ok(mut r) = Renderer::headless(64, 48).map_err(|e| eprintln!("skipping: {e:#}")) else { return };
+    let white = r.texture(1, 1, &[255; 4]);
+    let quad = |c: [[f32; 3]; 4], color: [f32; 4]| -> Vec<StaticVertex> { c.map(|pos| StaticVertex { pos, uv: [0.0; 2], color, cell: [0.0; 4], normal: [0.0; 4] }).to_vec() };
+    let idx = [0, 1, 2, 0, 2, 3];
+    let floor = r.static_mesh(&quad([[-50.0, 0.0, -50.0], [50.0, 0.0, -50.0], [50.0, 0.0, 50.0], [-50.0, 0.0, 50.0]], [0.0, 1.0, 0.0, 1.0]), &idx, white.clone());
+    // the ground: red at half
+    let ground = r.sorted_mesh(&quad([[-50.0, -0.05, -50.0], [50.0, -0.05, -50.0], [50.0, -0.05, 50.0], [-50.0, -0.05, 50.0]], [0.5, 0.0, 0.0, 1.0]), &idx, white);
+    let mut cam = Camera::new(Vec3::new(0.0, 2.0, 5.0), Vec3::new(0.0, -1.0, -10.0), 0.8);
+    (cam.sky_cull, cam.sky_depth, cam.sky_scene) = (false, true, true);
+    r.render_with(&cam, &[&ground], &[&floor], &[], None, &[], None).unwrap();
+    let img = r.capture().unwrap();
+    let p = &img.rgba[((img.height / 2 * img.width + img.width / 2) * 4) as usize..][..4];
+    assert!(p[0] > p[1] && (126..=129).contains(&p[0]), "the ground over the floor, its red at half: {p:?}");
+}

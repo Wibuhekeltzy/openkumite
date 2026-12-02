@@ -6463,6 +6463,7 @@ impl App {
                 cam.sky_first = scene.sky_first;
                 cam.sky_cull = !scene.sky_model || scene.sky_cull;
                 cam.sky_depth = scene.sky_model;
+                cam.sky_scene = scene.sky_model && !scene.sky_floor_depth;
                 cam.background = Some(scene.background);
                 scene_lighting(&mut cam, scene);
                 // op 10's effect and op 16's beam light the actors too (0x3531F0 from 0x3A2BC0 / 0x3A8C50; PCSX2's
@@ -6488,6 +6489,7 @@ impl App {
                 // (an arcade stage's model: both sides of its faces)
                 cam.sky_cull = !scene.sky_model || scene.sky_cull;
                 cam.sky_depth = scene.sky_model;
+                cam.sky_scene = scene.sky_model && !scene.sky_floor_depth;
                 cam.background = Some(scene.background);
                 scene_lighting(&mut cam, scene);
                 (cam, Vec::new())
@@ -6533,6 +6535,7 @@ impl App {
                 // (an arcade stage's model: both sides of its faces)
                 cam.sky_cull = !scene.sky_model || scene.sky_cull;
                 cam.sky_depth = scene.sky_model;
+                cam.sky_scene = scene.sky_model && !scene.sky_floor_depth;
                 cam.background = Some(scene.background);
                 (cam, Vec::new())
             }
@@ -7747,10 +7750,12 @@ fn stage_view(cam: &mut Camera, scene: &Scene, pair: [glam::Vec3; 2], free_cam: 
         (cam.sky_y_scale, cam.sky_first, cam.sky_cull) = (1.0, false, false);
     }
     // an arcade stage: its model around the fighters' midpoint (x, z; 0x801D9118 of the arcade program), drawn after
-    // the floor, hidden where the floor lies nearer (the helipad's tower below its deck, as the arcade shows it)
+    // the floor, hidden where the floor lies nearer (the helipad's tower below its deck, as the arcade shows it), its
+    // ground over the floor (`Camera::sky_scene`)
     if scene.sky_model {
         cam.sky = glam::Mat4::from_translation(glam::Vec3::new(mid.x, 0.0, mid.z));
         (cam.sky_y_scale, cam.sky_first, cam.sky_cull, cam.sky_depth) = (1.0, false, scene.sky_cull, true);
+        cam.sky_scene = !scene.sky_floor_depth;
     }
     // Force's backdrop wall, the original's 2D strip (0x800B4914): drawn first, the floor over it up to the wall; not
     // turned by the camera's roll but stepped up along the screen (its posts stay upright)
