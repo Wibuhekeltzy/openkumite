@@ -2761,8 +2761,17 @@ impl App {
             let own = self.roster.ttt.is_none() && (humans == [true; 2] || mode == Some(Mode::TeamBattle));
             let call = |w: usize| {
                 let fs = fight.bout.game.sound.as_ref()?;
-                let tiger = fight.setup.as_ref().and_then(|s| s.players.get(w)).is_some_and(|&(i, c)| self.roster.characters.get(i).is_some_and(|ch| ch.id * 4 + c == 34));
-                (!tiger).then(|| sound.winner_voice(fs.banks.get(w)?, *fs.voices.get(w)?)).flatten()
+                let player = fight.setup.as_ref().and_then(|s| s.players.get(w)).copied();
+                let tiger = player.is_some_and(|(i, c)| self.roster.characters.get(i).is_some_and(|ch| ch.id * 4 + c == 34));
+                // (an extra fighter's bank has no name in it, its program 0 a grunt: its Tekken 3 namesake's call, or none)
+                let (bank, row) = match player.and_then(|(i, _)| self.roster.characters.get(i)).filter(|ch| !ch.prefix.is_empty()) {
+                    Some(ch) => {
+                        let m = namesake(&self.roster, ch)?;
+                        (format!("m{m:03}"), self.roster.voice_of.get(&m).copied().unwrap_or(0))
+                    }
+                    None => (fs.banks.get(w)?.clone(), *fs.voices.get(w)?),
+                };
+                (!tiger).then(|| sound.winner_voice(&bank, row)).flatten()
             };
             let mut wins = None;
             sounds.extend(events.filter_map(|&e| match e {
@@ -9469,6 +9478,11 @@ fn demo_list(roster: &Roster, ids: &[usize]) -> Vec<usize> {
     ids.iter().copied().chain(extras).filter_map(|id| roster.index_of(id)).collect()
 }
 
+/// An extra fighter's Tekken 3 namesake (Tekken 2's Paul: Tekken 3's): its first model.
+fn namesake(roster: &Roster, extra: &menu::Character) -> Option<usize> {
+    roster.characters.iter().find(|c| c.prefix.is_empty() && c.name == extra.name)?.costumes.first().copied()
+}
+
 /// `--help`: the command line.
 const HELP: &str = "\
 OpenKumite, a 3D fighting game engine that plays the data converted from your own game discs. Usage: openkumite [OPTIONS]
@@ -10064,6 +10078,17 @@ mod tests {
         let list: Vec<usize> = super::demo_list(&roster, &ids).into_iter().map(|i| roster.characters[i].id).collect();
         assert!(list.starts_with(&ids), "the original's first: {list:?}");
         assert!(roster.characters.iter().filter(|c| !c.prefix.is_empty()).all(|c| list.contains(&c.id)), "{list:?}");
+    }
+
+    /// #420: a Tekken 2 fighter winning is called by its Tekken 3 namesake's name (Paul's model 71); one without a
+    /// namesake (Kazuya) by none (its bank has no name: YOU WIN instead of a grunt).
+    #[test]
+    fn tekken_2_winners_take_their_tekken_3_namesakes_call() {
+        let roster = super::Roster::load(&crate::test_assets().join("gamedata"));
+        let extra = |name: &str| roster.characters.iter().find(|c| !c.prefix.is_empty() && c.name == name);
+        let (Some(paul), Some(kazuya)) = (extra("Paul"), extra("Kazuya")) else { return };
+        assert_eq!(super::namesake(&roster, paul), Some(71));
+        assert_eq!(super::namesake(&roster, kazuya), None);
     }
 
     /// #352: Hong Kong's light 3 from green (cos 1, p 0) through yellow to red (p 0x800) and back, as 0x80082664
