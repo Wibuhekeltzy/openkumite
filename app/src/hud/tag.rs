@@ -124,7 +124,8 @@ impl TagHud {
             let t = format!("STAGE {n}/{of}");
             art.text(&painter, &v, 0, 6, crate::art::CENTRE - art.text_w(0, &t) / 2.0, d.gem_y + ROW_DY + 4.0, &t, Color32::WHITE);
         }
-        crate::debug::mark_under(&painter);
+        // (all over the fighters: the second row of bars reaches down where the four stand, and this mode has no
+        // original to draw it behind them as Tekken 3's 1-on-1 HUD is, in its list B)
         let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::unique("hud_front"))).with_clip_rect(v.rect);
         let first = usize::from(g.round != 1);
         match g.phase {
@@ -168,5 +169,29 @@ impl TagHud {
             }
             TagPhase::Fight => {}
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+    use super::*;
+    use kumite_game::tag::Slot;
+
+    /// The tag brawl's HUD is drawn over the four fighters, none of it behind them (v0.7.5's videos: Paul's kick
+    /// over Jun's bar, Gun Jack over P.Jack's name plate).
+    #[test]
+    fn the_tag_hud_is_over_the_fighters() {
+        let root = crate::test_assets();
+        let (Ok(a), Ok(b)) = (kumite_assets::Assets::new(&root), kumite_fs::read(&root.join("gamedata/screens.json"))) else { return };
+        let d = super::super::HudData::load(&serde_json::from_slice(&b).unwrap(), &serde_json::Value::Null);
+        let slots = [71, 79, 103, 87].map(|record| Slot { record, cpu: Some((2, 9)) });
+        let g = TagGame::load(&a, slots, vec![0, 0, 1, 1], kumite_game::ai_data(&a).unwrap(), 2).unwrap();
+        let ctx = egui::Context::default();
+        let art = Art::load(&ctx, &root);
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| TagHud::default().draw(ui.ctx(), &art, &d, &g, &TagInfo::default(), false));
+        out.textures_delta.clear();
+        let behind = out.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Callback(c) if c.callback.is::<crate::debug::UnderMarker>()));
+        assert!(!behind, "a part of the tag HUD is drawn behind the fighters");
     }
 }
