@@ -1188,6 +1188,8 @@ impl Game {
             std::mem::swap(&mut self.bodies[1 - w], &mut b[w].body);
             std::mem::swap(&mut self.characters[1 - w], &mut b[w].character);
         }
+        // (the slot's face runs on, its blinks on the game's rand(); only the face nodes as shown are the last model's)
+        self.tag_faces[1 - w].new_model();
     }
 
     /// Start with the round-start camera fly-in (variant = round counter % 10). While it plays the

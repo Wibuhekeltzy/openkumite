@@ -139,6 +139,11 @@ impl Face {
         self.shown = Some(shown);
     }
 
+    /// Another model in the slot: its face nodes start from its bind, not the last model's as shown.
+    pub fn new_model(&mut self) {
+        self.shown = None;
+    }
+
     /// Pose the face nodes of `pose` (node world matrices) as shown (a turned node's scale, the eyes', as it is).
     pub fn apply(&self, p: &Poses, character: &Character, pose: &mut [Mat4]) {
         let Some(shown) = &self.shown else { return };

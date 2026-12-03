@@ -3460,3 +3460,37 @@ fn the_people_are_cut_at_the_nearer_fighter() {
     assert_eq!(kumite_game::people_cut(eye, forward, [Vec3::new(-3.0, 0.0, -12.0), Vec3::new(3.0, 0.0, -9.0)]), 9.0);
     assert_eq!(kumite_game::people_cut(eye, forward, [Vec3::new(0.0, 0.0, -1.0), Vec3::new(0.0, 0.0, -2.0)]), 3.0);
 }
+
+/// The partner's win pose and the next round draw each face with its own face nodes: Law posing in Hwoarang's place,
+/// then Hwoarang back in round 2, each face node's place within its own model's face poses (not the other's left over).
+#[test]
+fn a_win_pose_partner_keeps_its_own_face() {
+    let Some(a) = assets() else { return };
+    let mut g = Game::load(&a, [HWOARANG, KING]).unwrap();
+    g.start_tag([kumite_game::Actor::load(&a, XIAOYU).unwrap(), kumite_game::Actor::load(&a, LAW).unwrap()]);
+    let check = |g: &Game, what: &str| {
+        let ch = &g.bodies[0].character;
+        let clip = &ch.clips[ch.clip("face").expect("a face track (convert the game again)")];
+        let pose = g.pose(0).0;
+        for (n, node) in ch.nodes.iter().enumerate().filter(|(_, x)| x.name.starts_with("node_")) {
+            let (Some(Some(places)), Some(parent)) = (clip.translations.get(n), node.parent) else { continue };
+            let at = (pose[parent].inverse() * pose[n]).w_axis.truncate();
+            let (lo, hi) = places.iter().fold((node.translation, node.translation), |(lo, hi), p| (lo.min(*p), hi.max(*p)));
+            assert!(at.cmpge(lo - 1e-4).all() && at.cmple(hi + 1e-4).all(), "{what}: node {n} at {at} out of its poses' {lo}..{hi}");
+        }
+    };
+    for _ in 0..120 {
+        g.step([Pad::default(); 2]);
+    }
+    check(&g, "Hwoarang");
+    assert!(g.pose_partner(1));
+    for _ in 0..40 {
+        g.step([Pad::default(); 2]);
+        check(&g, "Law posing");
+    }
+    g.reset_round();
+    for _ in 0..40 {
+        g.step([Pad::default(); 2]);
+        check(&g, "Hwoarang in round 2");
+    }
+}
