@@ -1008,10 +1008,18 @@ impl Game {
             std::mem::swap(&mut self.bodies[i], &mut b[i].body);
             std::mem::swap(&mut self.characters[i], &mut b[i].character);
         }
-        // shortcut: the benched member's fingers are not kept, they ease in from the model's again; upgrade by
-        // benching them with the body
-        self.hands[i] = Default::default();
+        self.new_model(i);
+        // (a tag starts the face's timer again too; the win pose's runs on)
         self.tag_faces[i] = Default::default();
+    }
+
+    /// Another model in slot `i` (a tag, the partner's win pose): its fingers, face nodes and springs start from its
+    /// own, not the last model's as shown.
+    /// shortcut: the benched member's fingers are not kept, they ease in from the model's again; upgrade by
+    /// benching them with the body
+    fn new_model(&mut self, i: usize) {
+        self.hands[i] = Default::default();
+        self.tag_faces[i].new_model();
         self.springs[i].clear();
     }
 
@@ -1188,8 +1196,8 @@ impl Game {
             std::mem::swap(&mut self.bodies[1 - w], &mut b[w].body);
             std::mem::swap(&mut self.characters[1 - w], &mut b[w].character);
         }
-        // (the slot's face runs on, its blinks on the game's rand(); only the face nodes as shown are the last model's)
-        self.tag_faces[1 - w].new_model();
+        // (the slot's face runs on, its blinks on the game's rand())
+        self.new_model(1 - w);
     }
 
     /// Start with the round-start camera fly-in (variant = round counter % 10). While it plays the

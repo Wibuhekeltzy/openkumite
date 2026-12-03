@@ -3494,3 +3494,24 @@ fn a_win_pose_partner_keeps_its_own_face() {
         check(&g, "Hwoarang in round 2");
     }
 }
+
+/// The partner's win pose and the next round start each slot's fingers and springs from its own model: Roger posing in
+/// True Ogre's slot (his tail's springs, not True Ogre's left over), True Ogre back in round 2.
+#[test]
+fn a_win_pose_partner_starts_its_own_fingers_and_springs() {
+    let Some(a) = assets() else { return };
+    let mut g = Game::load(&a, [HWOARANG, TRUE_OGRE]).unwrap();
+    g.start_tag([kumite_game::Actor::load(&a, ROGER).unwrap(), kumite_game::Actor::load(&a, LAW).unwrap()]);
+    let fresh = |g: &Game, what: &str| assert!(g.hands[1].turns.is_none() && g.springs[1].is_empty(), "{what}: the last model's fingers or springs");
+    for _ in 0..120 {
+        g.step([Pad::default(); 2]);
+    }
+    assert!(g.hands[1].turns.is_some() && !g.springs[1].is_empty(), "True Ogre's fingers and springs run");
+    assert!(g.pose_partner(0));
+    fresh(&g, "Roger posing");
+    for _ in 0..40 {
+        g.step([Pad::default(); 2]);
+    }
+    g.reset_round();
+    fresh(&g, "True Ogre in round 2");
+}
