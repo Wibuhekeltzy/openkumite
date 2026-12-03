@@ -690,7 +690,8 @@ fn the_cpu_beats_an_idle_player_and_poses() {
 /// and the result ends there, as the PS1's 0x8003D30C (+0x58 >= the motion's length - 1; PCSX-Redux, Heihachi's
 /// motion_137 and motion_136); the Tekken 2 fighters too. The loser never holds it, even with a round won before
 /// (+0x48 is the win pose's variant, 0 for the loser; the remake's round_flow `_win_wait`, PCSX-Redux): rounds 0-1, 1-1
-/// and 1-2, the last two on time, so the winner of rounds 2 and 3 poses beside a standing loser with a round.
+/// and 1-2, the last two on time, so the winner of rounds 2 and 3 poses beside a standing loser with a round. Shown
+/// as it is: no ease into it or toward the stance in its last 16 frames (round state 6, 0x8003D290; #347's slip).
 #[test]
 fn every_win_pose_holds_to_its_last_frame_and_ends_the_result() {
     let Some(a) = assets() else { return };
@@ -721,6 +722,8 @@ fn every_win_pose_holds_to_its_last_frame_and_ends_the_result() {
                 let Phase::Result { winner: Some(w) } = before else { continue };
                 let f = &b.game.fight.fighters[w];
                 let what = format!("model {} pick {pick} wins {:?}: {:?} at {:?}", m.model_record, b.wins, f.animation(&b.game.fight.data), b.phase);
+                // (no ease: round state 6 holds the skip count, PCSX-Redux: +0x181C 0 through Law's pose)
+                assert!(f.eased().is_none(), "{what}: eased toward its stance");
                 if let Phase::Result { .. } = b.phase {
                     assert_eq!(*pose.get_or_insert(f.current), f.current, "{what}: left the pose");
                     left = f.current_move(&b.game.fight.data).frames - f.frame - 1;

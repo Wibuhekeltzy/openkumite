@@ -788,7 +788,7 @@ impl Bout {
                 self.game.show(Some((r.pos / 2, r.pos % 2 == 1)));
             }
             Phase::Result { winner } => {
-                self.game.step([Pad::default(); 2]);
+                self.result_step();
                 let end = &self.game.camera.data().end;
                 let (cap, loser_frames, draw_frames) = (end.pose_cap, end.loser_frames, end.draw_frames);
                 // Tekken Tag: the pose stage's 300 frames
@@ -816,8 +816,21 @@ impl Bout {
                     self.end_result(winner);
                 }
             }
-            Phase::MatchOver { .. } => self.game.step([Pad::default(); 2]),
+            Phase::MatchOver { .. } => self.result_step(),
             Phase::Interlude => {}
+        }
+    }
+
+    /// A step of the result or after it: Tekken 3's round states 6 and 9 hold the ease skip count at 2 (0x8003D290), so
+    /// the win pose plays on its own frames, never eased into or toward the stance (#347).
+    fn result_step(&mut self) {
+        let t3 = self.game.rounds.is_none();
+        for f in &mut self.game.fight.fighters {
+            f.ease_off = t3;
+        }
+        self.game.step([Pad::default(); 2]);
+        for f in &mut self.game.fight.fighters {
+            f.ease_off = false;
         }
     }
 
@@ -963,6 +976,11 @@ impl Bout {
         let motions = data.end.motions.clone();
         self.phase = Phase::Result { winner };
         self.phase_frame = 0;
+        // (round state 6 sets the ease skip count as it starts, 0x8003D218: the pose's first frame shows no ease either)
+        let t3 = self.game.rounds.is_none();
+        for f in &mut self.game.fight.fighters {
+            f.ease_off = t3;
+        }
         let tag = self.game.rounds.clone();
         match winner {
             // Tekken Tag's arcade lost (0x36E6C8): the loser and its partner, in the winner's place, play the team's

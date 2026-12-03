@@ -772,6 +772,9 @@ pub struct Fighter {
     /// (+0xB390, +0xB5D2); struck, until a move starts on a frame it is not (+0xF3: 0x371F58, 0x36A8F8).
     ease: Ease,
     ease_last: Option<Current>,
+    /// Tekken 3's ease skip count (0x800A8D6C) held at 2: round state 6 sets it each step (0x8003D290), so the win pose
+    /// plays with no ease at all (PCSX-Redux: +0x181C stays 0 through it). Set by the bout for the steps it holds.
+    pub ease_off: bool,
     /// Tekken 3's +0xDA: a new motion started (0x8002F900), kept until a step does not start with the queued move
     /// (0x8002F4A8); Tekken Tag's +0x134 as a reaction's commit sets it, kept through its hold (0x36A500); the last
     /// commit was the END look-ahead's (+0x8B 3, 0x8002DCD4).
@@ -901,6 +904,7 @@ impl Fighter {
             jump_window: false,
             ease: Ease::default(),
             ease_last: None,
+            ease_off: false,
             new_motion: false,
             again: false,
             exec_mark: 0,
@@ -2626,7 +2630,10 @@ impl Fighter {
         // 0x4000, Unknown's only) is left out
         // (+0x135 && +0xF3: juggled or in the move's jump window, struck in it)
         let airborne = self.juggle != 0 || self.air.is_some() || j0 != 0 && (j0..=j1).contains(&frame);
-        let (cut, hold) = if tag {
+        // (the skip count ends any ease and starts none, 0x8003C2AC)
+        let (cut, hold) = if self.ease_off {
+            (true, true)
+        } else if tag {
             (fl & 0x181 != 0 || self.reacting || last_fl & fl & 0x40 != 0 || ko, fl & 2 != 0 || (active[0] != 0 && frame <= active[1]) || self.juggle != 0 || airborne && self.struck_in_move || ko)
         } else {
             // Tekken 3 (0x8003C87C, 0x8003C9B4): the move's +0x24 bits 0x100 / 0x200 (a commit on the frame of a hit or
@@ -2766,7 +2773,7 @@ impl Fighter {
     /// The joint turns and the root height eased, while an ease is on (for the pose drawn).
     pub fn eased(&self) -> Option<(Turns, f32)> {
         // (none without the turns: Tekken 3's root carries the height)
-        (self.ease.mode != 0 && self.shown_turns[0] != [0; 9]).then_some((self.shown_turns, self.shown_height as f32 - self.anim_root_y))
+        (self.ease.mode != 0 && !self.ease_off && self.shown_turns[0] != [0; 9]).then_some((self.shown_turns, self.shown_height as f32 - self.anim_root_y))
     }
 
     /// Juggle flight (0x8003F238): the physics height replaces the animation's root height until landing, with
