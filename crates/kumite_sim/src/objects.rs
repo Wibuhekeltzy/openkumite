@@ -225,6 +225,9 @@ pub struct Objects {
     /// rand()'s state (0x800A39B8). Tekken 3's one stream: the blinks, the sounds and the CPUs draw from it too, in the
     /// game's order.
     pub seed: u32,
+    /// Tekken Tag: the CPUs' generator (gp-0x64E8, [`crate::ai::AiRng::lcg`]) while the fight steps: Unknown's draw
+    /// adds it to rand() (0x3800D8).
+    pub lcg: u32,
     /// Tekken 3: the objects the last pass ran (0x800A9194), the limb glows with them: the sparks' odds.
     pub count: i32,
     /// Tekken 3: the display's field this frame (0x800ADEFC, 0x80080D98), every other frame: the breath strikes for

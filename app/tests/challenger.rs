@@ -47,7 +47,7 @@ fn tekken3_challenger_wins_and_goes_on() {
 
 #[test]
 fn tekken_tag_challenger_wins_and_goes_on() {
-    let args = ["--mode", "ttt-arcade", "--player", "xiaoyu", "--opponent", "jin", "--keys", "400:p2:start,500:p2:b1,520:p2:right,530:p2:b1,560:b1,580:b1"];
+    let args = ["--mode", "ttt-arcade", "--player", "xiaoyu", "--opponent", "jin", "--keys", "500:p2:start,600:p2:b1,620:p2:right,630:p2:b1,660:b1,680:b1"];
     let Some((loads, won)) = fights("OK_TTT_ASSETS", "ttt", 6000, &args) else { return };
     // both pick again (2P Jin, 1P Xiaoyu); 2P's Jin goes on against stage 1's CPU on 1P's side
     assert_eq!(loads.len(), 3, "the fights: {loads:?}");

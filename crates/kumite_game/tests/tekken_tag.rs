@@ -1843,6 +1843,41 @@ fn unknown_takes_other_fighters_moves() {
     assert!(seen.len() >= 2, "her CPU's {seen:?}");
 }
 
+/// The tag arcade's final (0x3AE210: +0x402): Xiaoyu and Paul against Unknown alone. Her life is 1.5 times (0x3C1350),
+/// her CPU never tags out (0x3827AC, 0x381278) and she recovers health up to her cap while not attacking (0x3C1900).
+#[test]
+fn the_finals_unknown_fights_the_tag_battle_alone() {
+    let Some(a) = assets() else { return };
+    let mut g = Game::load(&a, [XIAOYU, UNKNOWN]).unwrap();
+    g.solo = [false, true];
+    g.start_tag([kumite_game::Actor::load(&a, PAUL).unwrap(), kumite_game::Actor::load(&a, UNKNOWN).unwrap()]);
+    let mut b = Bout::new(g, kumite_game::ai_data(&a).unwrap(), 1, false);
+    b.team_intro = true;
+    b.set_cpu(1, Some((1, 7)));
+    while b.phase != Phase::Fight {
+        b.step([Pad::default(); 2]);
+    }
+    let gd = b.game.fight.data.clone();
+    let max = gd.max_health_of(Some(33), 100);
+    let f = &b.game.fight.fighters[1];
+    assert_eq!((f.max_health, f.health), (((max >> 4) * 15 / 10) << 4, f.max_health), "her life x 1.5, full");
+    assert_eq!(b.game.fight.fighters[0].max_health, gd.max_health_of(b.game.fight.fighters[0].character, 100));
+    let p1 = parse_script(&"f*6,1*2,n*6,2*2,n*10,f*6,d+3*3,n*20,".repeat(40)).unwrap();
+    let mut regained = false;
+    for pad in p1 {
+        let before = b.game.fight.fighters[1].health;
+        b.step([pad, Pad::default()]);
+        let (f, t) = (&b.game.fight.fighters[1], &b.game.fight.teams.as_ref().unwrap()[1]);
+        assert_eq!(t.active, 0, "she never tags");
+        assert!(f.health <= t.members[0].cap || f.health == before);
+        regained |= b.phase == Phase::Fight && f.health > before && !f.struck;
+        if b.phase != Phase::Fight {
+            break;
+        }
+    }
+    assert!(regained, "she recovers");
+}
+
 /// The drawn skeleton is the game's joint places too (0x3478F0): Jack-2's knee is 390 down his thigh.
 #[test]
 fn jack2_is_drawn_with_the_games_joints() {
@@ -2224,36 +2259,44 @@ fn a_single_match_keeps_its_fly_in() {
     assert!(b.phase == Phase::Call && b.game.camera.in_intro(), "{:?}", b.phase);
 }
 
-/// Against the CPU, round 1 starts with the CPU's team alone on its shot for 92 frames (0x3B5328), the call after;
-/// the same frames each time.
+/// Round 1 starts with the teams on their shots (0x3B5328: 92 frames, the second its set-up frame more), the call
+/// after; the same frames each time. Against the CPU the player's team first, then the CPU's (PCSX2's arcade: Xiaoyu
+/// and Paul, then the final's Unknown alone, the other slot not drawn); CPU against CPU the second side's alone.
 #[test]
-fn the_cpu_team_shows_before_round_1() {
+fn the_teams_show_before_round_1() {
     let Some(a) = assets() else { return };
     if !a.root.join("gamedata/camera.json").exists() {
         return;
     }
-    let run = || {
-        let mut g = Game::load(&a, [PAUL, LEI]).unwrap();
-        g.start_tag([kumite_game::Actor::load(&a, LAW).unwrap(), kumite_game::Actor::load(&a, JIN).unwrap()]);
+    let run = |cpus: &[usize], solo: bool| {
+        let mut g = Game::load(&a, [PAUL, if solo { UNKNOWN } else { LEI }]).unwrap();
+        g.solo = [false, solo];
+        g.start_tag([kumite_game::Actor::load(&a, LAW).unwrap(), kumite_game::Actor::load(&a, if solo { UNKNOWN } else { JIN }).unwrap()]);
         let mut b = Bout::new(g, kumite_game::ai_data(&a).unwrap(), 2, false);
         b.team_intro = true;
-        b.set_cpu(1, Some((1, 0)));
+        for &i in cpus {
+            b.set_cpu(i, Some((1, 0)));
+        }
         let mut seen = Vec::new();
-        for _ in 0..100 {
+        for _ in 0..200 {
             b.step([Pad::default(); 2]);
-            seen.push((b.phase, b.game.camera.view.eye, b.game.fight.fighters[1].frame));
+            seen.push((b.phase, b.game.camera.view.eye, b.game.fight.fighters[1].frame, b.game.visible));
         }
         seen
     };
-    let seen = run();
+    let shown = |seen: &[(Phase, [i64; 3], u32, [bool; 2])], t: usize| seen.iter().filter(|s| s.0 == Phase::TeamIntro { team: t }).count();
+    let seen = run(&[1], false);
+    assert_eq!((seen[0].0, shown(&seen, 0), shown(&seen, 1), seen[185].0), (Phase::TeamIntro { team: 0 }, 92, 93, Phase::Call), "{:?}", &seen[..3]);
     // the intro motions (150 frames) from frame 60, their last 90 (0x368398 under the intro's flag; 0x447480's 255)
     if a.gamedata::<serde_json::Value>("camera.json").is_ok_and(|c| c["team_intro"]["start_frames"].is_array()) {
-        assert_eq!(seen[0].2, 61, "{:?}", &seen[..3]);
+        assert_eq!(seen[93].2, 61, "{:?}", &seen[91..94]);
     }
-    let shown = seen.iter().take_while(|s| s.0 == Phase::TeamIntro { team: 1 }).count();
-    assert_eq!((shown, seen[shown].0), (92, Phase::Call), "{:?}", &seen[..3]);
     assert_ne!(seen[0].1, seen[60].1, "the shot moves");
-    assert_eq!(seen, run());
+    assert_eq!(seen, run(&[1], false));
+    let demo = run(&[0, 1], false);
+    assert_eq!((demo[0].0, shown(&demo, 0), shown(&demo, 1)), (Phase::TeamIntro { team: 1 }, 0, 92));
+    let solo = run(&[1], true);
+    assert_eq!((shown(&solo, 0), shown(&solo, 1), solo[100].3), (92, 93, [false, true]));
 }
 
 /// The win pose's camera (0x35BB58): one eye H * 5200 / 955 + 1440 from the winner, closing 8 a frame.

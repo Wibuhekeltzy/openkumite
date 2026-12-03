@@ -244,6 +244,8 @@ impl TagMember {
 pub struct TagTeam {
     pub members: [TagMember; 2],
     pub active: usize,
+    /// The arcade's final Unknown, alone (+0x402, 0x3AE210): she never tags, and recovers health herself.
+    pub solo: bool,
 }
 
 impl TagTeam {
@@ -1107,9 +1109,9 @@ impl Fighter {
     /// Commit a cancel or END link with its transition type (0x8002F3AC, handlers 0x80019D40): where the new move
     /// starts (frame 1, the next frame, or backwards), the root kept in place, and its facing: the yaws at the
     /// commit, an auto-turn and the per-frame tracking mode (facing_re §2.2). `end`: an END link.
-    fn commit(&mut self, gd: &GameData, to: Current, alias: usize, transition: u32, end: bool, anims: &dyn Animations, seed: &mut u32) {
+    fn commit(&mut self, gd: &GameData, to: Current, alias: usize, transition: u32, end: bool, anims: &dyn Animations, objects: &mut objects::Objects) {
         // Unknown takes another's moves first, the move then her new moveset's alias (0x36A70C)
-        let to = if transition & dialect::TRANSITION_MORPH != 0 { self.take_moves(seed).and_then(|_| self.resolve(alias)).unwrap_or(to) } else { to };
+        let to = if transition & dialect::TRANSITION_MORPH != 0 { self.take_moves(objects).and_then(|_| self.resolve(alias)).unwrap_or(to) } else { to };
         let buffered = std::mem::take(&mut self.queued_buffered);
         self.reacting &= self.struck;
         let t = transition & 0x3F;
@@ -1877,18 +1879,18 @@ impl Fighter {
         cancels.get(mv.cancel_start..)?.iter().find(|c| c.kind == CancelKind::End).map(|c| c.dest)
     }
 
-    /// Walk the current move's command list (EXE 0x8002DE24), queueing the first entry whose input,
-    /// frame window and condition match. Returns the END link when the list reaches it.
     /// Tekken Tag's Unknown takes another fighter's moves (0x36A70C): her player's among the bodies but the one
     /// numbered as her moveset (0x36C278), her CPU's drawn until one is not left out (0x36C318 with the entries'
     /// parameter 0x23; its other cases, Mokujin's pool and a moveset by number, no entry has).
-    fn take_moves(&mut self, seed: &mut u32) -> Option<()> {
+    fn take_moves(&mut self, objects: &mut objects::Objects) -> Option<()> {
         // (0x4FFC60 / 0x4FFCC0: never Jack's, Ogre's, Mokujin's, Roger's, Ganryu's, Devil's nor her own)
         const NEVER: [i64; 11] = [11, 14, 15, 16, 17, 20, 21, 22, 27, 29, 33];
-        // 0x3800D8's 0..n from rand() (0x40FBD0). shortcut: it adds the AI's LCG (gp-0x64E8), here rand() alone
+        // 0x3800D8's 0..n: rand() (0x40FBD0) plus the CPUs' generator, which then steps
         let mut random = |n: i64| {
-            *seed = seed.wrapping_mul(0x41C6_4E6D).wrapping_add(0x3039);
-            (n * i64::from(*seed & 0x7FFF)) >> 15
+            objects.seed = objects.seed.wrapping_mul(0x41C6_4E6D).wrapping_add(0x3039);
+            let r = objects.seed.wrapping_add(objects.lcg) & 0x7FFF;
+            objects.lcg = objects.lcg.wrapping_mul(5).wrapping_add(3);
+            (n * i64::from(r)) >> 15
         };
         // (her CPU's ask spent. shortcut: 0x36CCA8 spends it when the entry is tested, here when it is taken)
         self.morph = false;
@@ -1908,6 +1910,8 @@ impl Fighter {
         Some(())
     }
 
+    /// Walk the current move's command list (EXE 0x8002DE24), queueing the first entry whose input,
+    /// frame window and condition match. Returns the END link when the list reaches it.
     fn walk_cancels(&mut self, gd: &GameData) -> Option<usize> {
         let mv = self.current_move(gd);
         let (cancels, start) = (&self.moves(gd, self.current.bank).cancels, mv.cancel_start);
@@ -2378,7 +2382,7 @@ impl Fighter {
     }
 
     /// Advance one frame of move logic.
-    fn step(&mut self, gd: &GameData, pad: Pad, facing_right: bool, anims: &dyn Animations, seed: &mut u32) {
+    fn step(&mut self, gd: &GameData, pad: Pad, facing_right: bool, anims: &dyn Animations, objects: &mut objects::Objects) {
         self.before_reaction = None;
         self.strike_from = None;
         self.started_with = None;
@@ -2483,7 +2487,7 @@ impl Fighter {
         if let Some((to, exec, transition)) = self.queued {
             let reached = if self.frame_step > 0 { exec != 255 && self.frame >= exec } else { self.frame as i64 <= exec as i64 };
             if reached {
-                self.commit(gd, to, self.queued_alias, transition, false, anims, seed);
+                self.commit(gd, to, self.queued_alias, transition, false, anims, objects);
                 // the new move's root on the frame it starts (Tekken Tag's 0x34E748 runs after the move logic; Tekken 3's
                 // root 0x8003AAF4 and ease 0x8003C270 too; its pushback, the facing pass's 0x8003F798, as on any step)
                 if !self.tag_rules(gd) {
@@ -2506,11 +2510,11 @@ impl Fighter {
         if self.frame > mv_frames || self.frame == 0 {
             let queued = self.queued;
             match queued {
-                Some((to, _, transition)) => self.commit(gd, to, self.queued_alias, transition, false, anims, seed),
+                Some((to, _, transition)) => self.commit(gd, to, self.queued_alias, transition, false, anims, objects),
                 None => match self.resolve(end_alias.unwrap_or(next_alias)) {
                     Some(to) => {
                         let t = end_transition(self.moves(gd, self.current.bank), self.current_move(gd));
-                        self.commit(gd, to, end_alias.unwrap_or(next_alias), t, true, anims, seed);
+                        self.commit(gd, to, end_alias.unwrap_or(next_alias), t, true, anims, objects);
                     }
                     None => self.frame = 1,
                 },
@@ -3432,7 +3436,7 @@ impl Fight {
             let f = &self.fighters[i];
             let mut lead = TagMember::new(f.moveset.clone(), f.character, f.max_health, r);
             lead.health = f.health;
-            TagTeam { members: [lead, p], active: 0 }
+            TagTeam { members: [lead, p], active: 0, solo: false }
         });
         for (f, t) in self.fighters.iter_mut().zip(&teams) {
             f.tag_partner = Some((t.partner().moveset.moveset_id, t.partner().character));
@@ -3445,7 +3449,7 @@ impl Fight {
     /// at the leaving fighter's root, facing the opponent. An opponent in the air: the next hit counts as a first
     /// air hit (the juggle count goes to -1).
     fn tag_swap(&mut self, i: usize) {
-        let Some(t) = self.teams.as_deref_mut().map(|t| &mut t[i]) else { return };
+        let Some(t) = self.teams.as_deref_mut().map(|t| &mut t[i]).filter(|t| !t.solo) else { return };
         let out = &self.fighters[i];
         t.members[t.active].health = out.health;
         t.active = 1 - t.active;
@@ -3489,8 +3493,13 @@ impl Fight {
         let fighting = self.state == RoundState::Fighting;
         let r = &self.data.tag;
         let Some(teams) = self.teams.as_deref_mut() else { return };
-        for (t, f) in teams.iter_mut().zip(&self.fighters) {
+        for (t, f) in teams.iter_mut().zip(self.fighters.iter_mut()) {
             let (a, b) = (t.active, 1 - t.active);
+            // a solo Unknown recovers as a benched partner does while not attacking (+0xD2: posture 0x18)
+            // shortcut: +0xD2 is 0 too while airborne (+0x135) or at +0x40 >= 0x4000, which is not kept
+            if t.solo && fighting && f.health < t.members[a].cap && f.posture(&self.data) & 0x18 == 0 {
+                f.health = (f.health + (((f.max_health >> 4) / r.regen_divisor) << 4)).min(t.members[a].cap);
+            }
             t.members[a].health = f.health;
             let p = &mut t.members[b];
             // (max / 6000 in the game's 20.12)
@@ -3807,12 +3816,12 @@ impl Fight {
             let mut pad = if controls { pads[i] } else { Pad::default() };
             // (the tag button only with a partner to tag, or Unknown's player's; her CPU's ask)
             let f = &mut self.fighters[i];
-            if self.teams.is_none() && !(f.mimic.is_some() && f.guard_input) {
+            if self.teams.as_ref().is_none_or(|t| t[i].solo) && !(f.mimic.is_some() && f.guard_input) {
                 pad.buttons &= !input::TAG;
             }
             f.morph |= pads[i].buttons & input::MORPH != 0;
             pad.buttons &= !input::MORPH;
-            self.fighters[i].step(&gd, pad, facing_right, anims[i], &mut self.objects.seed);
+            self.fighters[i].step(&gd, pad, facing_right, anims[i], &mut self.objects);
         }
         let screen_right = self.screen_right;
         let player_root = self.fighters[0].root();
@@ -3821,7 +3830,7 @@ impl Fight {
                 // like fighter 1: facing right when the player is to its right
                 let facing_right = (e.root() - player_root).dot(screen_right) < 0.0;
                 let pad = if self.state == RoundState::Fighting { pad } else { Pad::default() };
-                e.step(&gd, pad, facing_right, anim, &mut self.objects.seed);
+                e.step(&gd, pad, facing_right, anim, &mut self.objects);
             }
         }
         // a soldier that starts a throw on the player becomes the pair
@@ -4003,7 +4012,7 @@ impl Fight {
                 Some((to, exec, t)) if t == TRANSITION_LINK && f.frame >= exec => {
                     let alias = f.queued_alias;
                     let roots = self.fighters.each_ref().map(|f| f.root());
-                    self.fighters[a].commit(&gd, to, alias, t, false, anims[a], &mut self.objects.seed);
+                    self.fighters[a].commit(&gd, to, alias, t, false, anims[a], &mut self.objects);
                     self.link(&gd, a, None);
                     for (f, r) in self.fighters.iter_mut().zip(roots) {
                         f.frame = 0;

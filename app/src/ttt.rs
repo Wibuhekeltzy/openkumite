@@ -662,10 +662,17 @@ impl Run {
         self.mode == TIME_ATTACK
     }
 
-    /// The tag partners of this fight (None: one on one).
+    /// The tag partners of this fight (None: one on one); a solo side's ([`Run::solo`]) its own fighter.
     pub fn bench(&self) -> Option<[(usize, usize); 2]> {
         let team = |k: usize| self.ladder.get(self.fight).filter(|_| !self.humans[k]).map_or(&self.teams[k], |c| &c.0);
-        tag(self.mode).then_some([*team(0).get(1)?, *team(1).get(1)?])
+        let partner = |k: usize| team(k).get(1).or(team(k).first().filter(|_| self.solo()[k]));
+        tag(self.mode).then_some([*partner(0)?, *partner(1)?])
+    }
+
+    /// The tag arcade's final (0x3AE210, settings +0x1A 1, fight 8): the CPU's Unknown fights the tag battle alone.
+    pub fn solo(&self) -> [bool; 2] {
+        let last = matches!(self.mode, ARCADE | TIME_ATTACK) && self.fight + 1 == self.ladder.len();
+        std::array::from_fn(|k| last && !self.humans[k])
     }
 
     /// A NEW CHALLENGER (0x3B1200): both sides pick again on the select (as the PS2 shows), the challenger on side
@@ -3580,10 +3587,12 @@ pub struct TagHud {
 }
 
 impl TagHud {
-    /// Per side its members' health, full health (16.16) and anger; the active one's health is its fighter's.
+    /// Per side its members' health, full health (16.16) and anger; the active one's health is its fighter's (the
+    /// final's solo Unknown's bar alone, as PCSX2 shows it).
     fn members(bout: &Bout, i: usize) -> Vec<(i32, i32, i32, i32)> {
         let f = &bout.game.fight.fighters[i];
         match bout.game.fight.teams.as_deref().and_then(|t| t.get(i)) {
+            Some(t) if t.solo => vec![(f.health, t.members[t.active].cap, f.max_health, t.members[t.active].anger)],
             Some(t) => (0..2)
                 .map(|k| {
                     let m = &t.members[k];
@@ -6077,7 +6086,8 @@ mod tests {
         let mut rival = run.clone();
         rival.fight = 6;
         assert_eq!(rival.bench().map(|b| (b[0], r.characters[b[1].0].id)), Some(((1, 0), 3)));
-        assert_eq!(last.bench(), None);
+        // (the boss alone: her own partner, PCSX2's team 0x440940 Unknown twice, +0x402 on her)
+        assert_eq!((last.bench().map(|b| b[1]), last.solo(), run.solo()), (Some(last.ladder[7].0[0]), [false, true], [false; 2]));
         // a lost fight: CONTINUE?; a won one: the next fight; the eighth won: the clear, the unlock
         let mut p = Progress::default();
         assert!(matches!(run.clone().after(&d, &r, &mut p, Some(1), [0; 2], [1; 2], None, 0, &mut seed), Next::Screen(Page::Continue { .. })));

@@ -995,7 +995,7 @@ impl App {
         if let (Some(run), Some(d)) = (&ttt, self.roster.ttt.as_ref()) {
             let model = |(c, k): (usize, usize)| self.roster.characters.get(c).and_then(|ch| ch.costumes.get(k).or(ch.costumes.first())).copied().unwrap_or(0);
             if let Some(b) = run.bench() {
-                game.tag_carry = run.carry;
+                (game.tag_carry, game.solo) = (run.carry, run.solo());
                 game.start_tag([kumite_game::Actor::load(&self.assets, model(b[0]))?, kumite_game::Actor::load(&self.assets, model(b[1]))?]);
             }
             let (r, clock) = run.rules(&d.round_frames);

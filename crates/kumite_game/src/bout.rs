@@ -538,15 +538,15 @@ impl Bout {
         matches!(self.phase, Phase::Replay { .. }) && self.frames & 0x10 != 0
     }
 
-    /// A fight step: the camera draws from the CPU's random streams, as the PS2's director does (Tekken Tag).
+    /// A fight step: the camera and Unknown's draw take the CPU's random streams, as the PS2's director does (Tekken Tag).
     /// `think`: Tekken Tag's CPUs input the next frame's pads after this one's sounds (0x36C4C0), on the fight's rand().
     fn fight_step(&mut self, pads: [Pad; 2], think: bool) {
-        if think {
-            self.game.step_fight(pads);
-            self.cpu_pads = self.input(pads, true);
-        }
         std::mem::swap(&mut self.ai_rng, &mut self.game.camera.rng);
         if think {
+            self.game.step_fight(pads);
+            std::mem::swap(&mut self.ai_rng, &mut self.game.camera.rng);
+            self.cpu_pads = self.input(pads, true);
+            std::mem::swap(&mut self.ai_rng, &mut self.game.camera.rng);
             self.game.step_after();
         } else {
             self.game.step(pads);
@@ -608,10 +608,10 @@ impl Bout {
                 *slot = if self.phase == Phase::Fight { *pad } else { Pad::default() };
             }
         }
-        // Tekken Tag (0x3B5328): before round 1 is called, the teams on their shots, side 0's first when side 1's
-        // pad is in (gp-0x7440), else side 1's
+        // Tekken Tag (0x3B5328): before round 1 is called, the teams on their shots, side 0's first when its pad is in
+        // (gp-0x7440: 1 in PCSX2's arcade, the player on side 0), else side 1's
         if self.phase == Phase::Call && self.phase_frame == 1 && self.round == 1 && std::mem::take(&mut self.team_intro) {
-            let first = usize::from(self.cpu[1].is_some());
+            let first = usize::from(self.cpu[0].is_some());
             if self.start_team(first) {
                 self.phase = Phase::TeamIntro { team: first };
             }
@@ -631,9 +631,10 @@ impl Bout {
                 // each team its set-up frame and its count from `frames` down to -1 (state 1); START ends both (0x3BAA38)
                 let frames = self.game.camera.data().team_intro.as_ref().map_or(0, |t| t.frames as u32 + 2);
                 if self.skip || self.phase_frame > frames {
-                    // the other team too, but not against the CPU (settings mode 8 with +0x1A 1: the CPU's only)
-                    let first = usize::from(self.cpu[1].is_some());
-                    if !self.skip && team == first && self.cpu.iter().all(Option::is_none) && self.start_team(1 - first) {
+                    // the other team too (PCSX2's arcade: the player's team, then the CPU's), but not CPU against CPU
+                    // shortcut: 0x3B55E4 shows one team in settings mode 8 with +0x1A 1, here taken for the CPUs' demo
+                    let first = usize::from(self.cpu[0].is_some());
+                    if !self.skip && team == first && self.cpu.iter().any(Option::is_none) && self.start_team(1 - first) {
                         self.phase = Phase::TeamIntro { team: 1 - first };
                     } else {
                         self.skip = false;
@@ -1143,7 +1144,7 @@ impl Bout {
                 force: (self.force && kumite_sim::Fight::is_player(i)).then_some(ForceSight { fight: f, me: i, pickups: &self.game.pickups }),
                 melee: false,
                 // (Tekken Tag's tag battle: the benched partner's health)
-                partner: f.teams.as_ref().and_then(|t| t.get(i)).map(|t| t.partner()).map(|p| (p.health, p.max_health)),
+                partner: f.teams.as_ref().and_then(|t| t.get(i)).filter(|t| !t.solo).map(|t| t.partner()).map(|p| (p.health, p.max_health)),
             }
         };
         // the round setup of both CPUs comes before either thinks (Tekken 3's of a human too: 0x800595D4's randint(30))
