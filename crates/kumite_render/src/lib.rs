@@ -504,11 +504,30 @@ pub struct StaticMesh {
     /// Level (its height under a hundredth of its width): an added one is light cast on a floor, not a lamp, and
     /// does not glow.
     flat: bool,
+    /// Its points' lowest and highest corners: the floor shadow skips a mesh wholly off the shadow picture.
+    bounds: [Vec3; 2],
+}
+
+/// The points' lowest and highest corners.
+fn bounds(vertices: &[StaticVertex]) -> [Vec3; 2] {
+    vertices.iter().fold([Vec3::splat(f32::MAX), Vec3::splat(f32::MIN)], |[lo, hi], v| [lo.min(Vec3::from(v.pos)), hi.max(Vec3::from(v.pos))])
+}
+
+/// Whether a mesh within `bounds` lies wholly off the shadow picture: the shader's `shadow_picture_at` of its corners
+/// (through the floor's transform) all past one edge, a little past for the soft shadows' taps.
+fn off_shadow_picture([lo, hi]: [Vec3; 2], floor: Mat4, shadow: [f32; 4], shadow_map: [f32; 4]) -> bool {
+    let l = Vec3::new(shadow[0], 1.0, shadow[1]).normalize();
+    let across = Vec3::new(l.z, 0.0, -l.x);
+    let a = if across.length_squared() > 1e-12 { across.normalize() } else { Vec3::X };
+    let (b, o) = (l.cross(a), Vec3::new(shadow_map[0], shadow[2], shadow_map[1]));
+    let at: Vec<[f32; 2]> =
+        (0..8).map(|i| floor.transform_point3(Vec3::select(glam::BVec3::new(i & 1 != 0, i & 2 != 0, i & 4 != 0), hi, lo)) - o).map(|d| [d.dot(a) * shadow_map[2], d.dot(b) * shadow_map[2]]).collect();
+    (0..2).any(|j| at.iter().all(|p| p[j] > 1.05) || at.iter().all(|p| p[j] < -1.05))
 }
 
 /// Whether the points lie level ([`StaticMesh::flat`]).
 fn level(vertices: &[StaticVertex]) -> bool {
-    let (lo, hi) = vertices.iter().fold((Vec3::splat(f32::MAX), Vec3::splat(f32::MIN)), |(lo, hi), v| (lo.min(Vec3::from(v.pos)), hi.max(Vec3::from(v.pos))));
+    let [lo, hi] = bounds(vertices);
     hi.y - lo.y <= 0.01 * (hi.x - lo.x).max(hi.z - lo.z)
 }
 
@@ -1564,6 +1583,7 @@ impl Renderer {
             late: false,
             first: false,
             flat: level(vertices),
+            bounds: bounds(vertices),
         }
     }
 
@@ -1582,6 +1602,7 @@ impl Renderer {
             late: false,
             first: false,
             flat: level(vertices),
+            bounds: bounds(vertices),
         }
     }
 
@@ -2081,7 +2102,8 @@ impl Renderer {
             if map_shadow.is_some() {
                 pass.set_pipeline(&pipes.floor_shadow_pipeline);
                 pass.set_bind_group(1, &self.shadow_map_group, &[]);
-                for m in statics {
+                // (a mesh wholly off the picture would only be multiplied by 1: #418, 5616 meshes on stage 0)
+                for m in statics.iter().filter(|m| !off_shadow_picture(m.bounds, cam.floor, g.shadow, g.shadow_map)) {
                     pass.set_vertex_buffer(0, m.vbuf.slice(..));
                     pass.set_index_buffer(m.ibuf.slice(..), wgpu::IndexFormat::Uint32);
                     pass.draw_indexed(0..m.count, 0, 0..1);
@@ -2383,6 +2405,19 @@ mod tests {
     use super::*;
 
     /// Law-A's floor light (an added plane 360 m wide) is level, its lanterns' glow (51 m high) not: only those glow.
+    #[test]
+    fn the_floor_shadow_skips_only_meshes_off_its_picture() {
+        // (light straight down, the picture 2.9 m about the origin: its half size's inverse)
+        let (shadow, map) = ([0.0, 0.0, 0.0, 1.0], [0.0, 0.0, 1.0 / 2.9, 0.5]);
+        let off = |lo: [f32; 3], hi: [f32; 3]| super::off_shadow_picture([Vec3::from(lo), Vec3::from(hi)], Mat4::IDENTITY, shadow, map);
+        assert!(!off([-10.0, 0.0, -10.0], [10.0, 0.0, 10.0]), "the floor under the fighters");
+        assert!(!off([2.5, 0.0, 2.5], [4.0, 3.0, 4.0]), "across the picture's corner");
+        assert!(off([4.0, 0.0, -1.0], [6.0, 5.0, 1.0]), "a wall past its edge");
+        assert!(off([-1.0, 0.0, -9.0], [1.0, 0.0, -4.0]), "the floor behind");
+        // (the picture moved with the fighters)
+        assert!(!super::off_shadow_picture([Vec3::new(4.0, 0.0, -1.0), Vec3::new(6.0, 5.0, 1.0)], Mat4::IDENTITY, shadow, [5.0, 0.0, 1.0 / 2.9, 0.5]));
+    }
+
     #[test]
     fn a_floors_added_light_is_level() {
         let v = |pos: [f32; 3]| StaticVertex { pos, uv: [0.0; 2], color: [1.0; 4], cell: [0.0; 4], normal: [0.0; 4] };
