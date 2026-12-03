@@ -3027,6 +3027,29 @@ fn extra_fighters_3_4_plays_their_tekken_2_move() {
     assert!(stomps.iter().take(3).all(|m| (m.1, m.2) == (60, 6)), "P.Jack's stomps: 60, unblockable: {stomps:?}");
 }
 
+/// Tekken 2 Lei looks back (#402): his 3,3 and 3,4 end turned away, and Tekken 2 goes on at their END to the moves
+/// that turn him round (slots 1692 / 1686: own moves 256 / 244), not straight to the stance.
+#[test]
+fn extra_fighters_lei_turns_round_after_3_3_and_3_4() {
+    let Some(a) = assets() else { return };
+    if !a.root.join("gamedata/movesets/moveset_t2_lei.json").exists() {
+        return eprintln!("the Tekken 2 pack is not there: skipped");
+    }
+    for (script, kick, turn) in [("n*20,3,n*6,3,n*90", "t2m_148", "t2m_149"), ("n*20,3,n*2,4,n*90", "t2m_138", "t2m_139")] {
+        let mut g = load_vs_dummy(&a, [936, MODEL_71]);
+        let mut seen: Vec<String> = Vec::new();
+        for pad in parse_script(script).unwrap() {
+            g.step([pad, Pad::default()]);
+            let m = &g.fight.fighters[0].current_move(&g.fight.data).anim;
+            if seen.last() != Some(m) {
+                seen.push(m.clone());
+            }
+        }
+        let k = seen.iter().position(|m| m == kick).unwrap_or_else(|| panic!("{script}: no {kick}: {seen:?}"));
+        assert_eq!(seen.get(k + 1).map(String::as_str), Some(turn), "{script}: {seen:?}");
+    }
+}
+
 /// P.Jack's Giant Foot Stomp comes down as Tekken 3's Gun Jack's (#424): the same move (133 frames, active 94-100, air
 /// 40-100), entered in Tekken 2 by links 0x12 / 0x13, which only track (0x80069BCC / 0x80069C50; the jump toward the
 /// opponent, 0x80064180, is links 0x15..0x18's), so it goes as far as its motion. From the round's start (2000 apart)
