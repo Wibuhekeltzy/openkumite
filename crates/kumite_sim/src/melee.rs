@@ -406,7 +406,8 @@ impl Melee {
             if self.tag_pairs {
                 pad.buttons &= !crate::input::TAG;
             }
-            self.actors[i].step(&gd, pad, facing_right, anims[i]);
+            // (no Unknown here: nothing draws)
+            self.actors[i].step(&gd, pad, facing_right, anims[i], &mut 0);
         }
         // throws and holds: a link move pairs the actor with its partner (a thrown actor breaking free) or its
         // target. Two throws on one pair on the same frame: the frame's parity picks the winner (0x800455A0)

@@ -201,6 +201,7 @@ pub struct ClothNode {
     pub flags: u8,
 }
 
+#[derive(Clone)]
 pub struct Character {
     pub name: String,
     pub nodes: Vec<Node>,

@@ -4285,7 +4285,7 @@ impl App {
             }
             L::TttVersus | L::TttArcade => {
                 // Tekken Tag's VS as its select starts it: --fighters' four a tag battle (A & C vs B & D), else 1 ON 1;
-                // its ARCADE: --player and --opponent the pair
+                // its ARCADE: --player and --opponent the pair, from fight --level
                 let Some(d) = roster.ttt.clone() else {
                     log::error!("--mode ttt-vs / ttt-arcade: not Tekken Tag's game data");
                     return;
@@ -4298,6 +4298,8 @@ impl App {
                 };
                 let mut run = ttt::Run::new(&d, roster, &ttt::progress(), mode, teams, &mut self.seed);
                 run.stage = spec.stage.unwrap_or(run.stage);
+                // (--level: the arcade from that fight, 8 Unknown's)
+                run.fight = spec.level.min(run.ladder.len().saturating_sub(1));
                 self.outcome(Outcome::TttFight(Box::new(run)));
             }
         }

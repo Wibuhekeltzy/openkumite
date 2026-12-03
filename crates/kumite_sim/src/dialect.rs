@@ -44,6 +44,8 @@ pub const COND_OFF_SCREEN: u32 = 0x101;
 /// runs' variants): 0x102-0x109.
 pub const COND_SCREEN: u32 = 0x102;
 pub const TRANSITION_SWAP: u32 = 0x100;
+/// Tekken Tag's swap bit with a parameter (bits 7-12): Unknown takes another fighter's moves (0x36A70C).
+pub const TRANSITION_MORPH: u32 = 0x200;
 
 /// A game's numbering, as ranges `(first, last, the engine's number for first)` and pairs `(its, the engine's)`.
 pub struct Dialect {
@@ -56,7 +58,7 @@ pub struct Dialect {
     /// Transition bits for the engine's 0x80 (turn around first) and 0x40.
     pub turn_bit: u32,
     pub bit6: u32,
-    /// The swap bit (with no parameter in bits 7-12: else Unknown's moveset change, not run).
+    /// The swap bit (with no parameter in bits 7-12: else Unknown's moveset change, [`TRANSITION_MORPH`]).
     pub swap_bit: u32,
     /// flags24 bits.
     pub flag_bits: &'static [(u32, u32)],
@@ -107,7 +109,7 @@ impl Dialect {
         }
         let t = c.transition;
         let bit = |b: u32, to: u32| if t & b != 0 { to } else { 0 };
-        let swap = if t >> 7 & 0x3F == 0 { bit(self.swap_bit, TRANSITION_SWAP) } else { 0 };
+        let swap = bit(self.swap_bit, if t >> 7 & 0x3F == 0 { TRANSITION_SWAP } else { TRANSITION_MORPH });
         c.transition = range(self.transition, t & 0x7F).unwrap_or(6) | bit(self.turn_bit, 0x80) | bit(self.bit6, 0x40) | swap;
         c
     }
@@ -408,7 +410,7 @@ mod tests {
             |t: u32| Cancel { cmd: 0x10, kind: data::CancelKind::Command, input: String::new(), req: 0, cond: 0, cond_tag: false, param: 0, dest: 0, win_start: 0, win_end: 0, exec: 0, transition: t };
         // 0x6021: type 33, the swap bit, 0x4000; Unknown's 0x3186 (a parameter in bits 7-12) is no swap
         assert_eq!(TTT.cancel(cancel(0x6021), &[]).transition, TRANSITION_FACE | TRANSITION_SWAP | 0x40);
-        assert_eq!(TTT.cancel(cancel(0x3186), &[]).transition & TRANSITION_SWAP, 0);
+        assert_eq!(TTT.cancel(cancel(0x3186), &[]).transition, 6 | TRANSITION_MORPH);
         let r = TagRules { relations: vec![[1, 31, 0, 31, 1], [0, 31, 11, 21, 1], [5, 31, 18, 31, -9], [0x22, 31, 4, 31, -1]], ..TagRules::default() };
         assert_eq!(r.anger(Some(1), Some(0), 5), 5, "Paul hit, Law angrier");
         assert_eq!(r.anger(Some(5), Some(18), 5), 0, "none");

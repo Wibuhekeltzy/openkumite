@@ -30,6 +30,8 @@ pub const TAG_COMMAND: u32 = 0x4000;
 /// The target button's bit in [`Pad::buttons`] (OpenKumite's own): with more than two on the stage, a press locks on
 /// to the next foe ([`crate::melee::Melee::cycle_target`]); no move reads it.
 pub const TARGET: u8 = 0x20;
+/// Tekken Tag: a CPU Unknown's 0x8003 entry picked (the AI's 0x381278 sets player +0x12B instead of a pad).
+pub const MORPH: u8 = 0x40;
 
 #[derive(Clone, Debug)]
 pub struct InputState {

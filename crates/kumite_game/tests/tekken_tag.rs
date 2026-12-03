@@ -1796,6 +1796,53 @@ fn mokujin_fights_with_a_copied_moveset() {
     assert!(seen.contains(&25) && seen.contains(&808) && seen.contains(&887), "{seen:?}");
 }
 
+/// Unknown (Jun's moves at first) takes other fighters' moves (0x36A70C), into their stance (alias 58) drawn with
+/// their motions: on her player's tag button (0x36C278), never tagging, and when her CPU asks (0x38A868).
+#[test]
+fn unknown_takes_other_fighters_moves() {
+    let Some(a) = assets() else { return };
+    // the movesets of the bodies she may take (0x4FFC60: not Jack's, Ogre's, Mokujin's, Roger's, Ganryu's, Devil's)
+    let pool = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 12, 13, 17, 18, 21, 22, 23, 24, 26, 28, 29, 30];
+    let fight = |cpu: bool| {
+        let mut b = Bout::new(Game::load(&a, [XIAOYU, UNKNOWN]).unwrap(), kumite_game::ai_data(&a).unwrap(), 2, false);
+        if cpu {
+            b.set_cpu(1, Some((1, 7)));
+        }
+        while b.phase != Phase::Fight {
+            b.step([Pad::default(); 2]);
+        }
+        assert_eq!(b.game.fight.fighters[1].moveset.moveset_id, Some(28), "Jun's moves");
+        b
+    };
+    let check = |b: &Bout, seen: &mut Vec<i64>| {
+        let f = &b.game.fight.fighters[1];
+        let id = f.moveset.moveset_id.unwrap();
+        if seen.last() != Some(&id) {
+            assert!(pool.contains(&id), "moveset {id}");
+            assert_eq!(f.alias, 58, "her new stance");
+            seen.push(id);
+        }
+        assert!(b.game.clip(1).is_some(), "no motion for move {} of moveset {id}", f.current.index);
+    };
+    let mut b = fight(false);
+    let tag = Pad { buttons: kumite_sim::input::TAG, ..Pad::default() };
+    let mut seen = vec![28];
+    for k in 0..400 {
+        b.step([Pad::default(), if k % 50 == 0 { tag } else { Pad::default() }]);
+        check(&b, &mut seen);
+    }
+    assert!(seen.len() >= 5, "her player's {seen:?}");
+    // her CPU against a Xiaoyu who keeps coming in with jabs
+    let mut b = fight(true);
+    let p1 = parse_script(&"f*6,1*2,n*6,2*2,n*10,".repeat(100)).unwrap();
+    let mut seen = vec![28];
+    for pad in p1 {
+        b.step([pad, Pad::default()]);
+        check(&b, &mut seen);
+    }
+    assert!(seen.len() >= 2, "her CPU's {seen:?}");
+}
+
 /// The drawn skeleton is the game's joint places too (0x3478F0): Jack-2's knee is 390 down his thigh.
 #[test]
 fn jack2_is_drawn_with_the_games_joints() {

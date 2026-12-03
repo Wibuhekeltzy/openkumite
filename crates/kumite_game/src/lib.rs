@@ -38,6 +38,7 @@ pub const UNITS: f32 = 1000.0;
 pub const REPLAY_RING: usize = 300;
 
 /// A fighter's converted character plus what the simulation needs from it.
+#[derive(Clone)]
 pub struct Body {
     pub character: Character,
     pub model_record: usize,
@@ -487,6 +488,8 @@ pub struct Game {
     face_rand: u32,
     /// The copying character's forms, for each fighter that is one.
     pub copiers: [Option<Copier>; 2],
+    /// Tekken Tag's Unknown's other movesets, for each fighter that is her.
+    pub mimics: [Option<Mimic>; 2],
     /// Added to the copying character's draws: the match's own (a bout's random stream starts the same every
     /// match; a replay keeps it, online every computer has the room's).
     pub copy_seed: u32,
@@ -695,6 +698,37 @@ impl Copier {
         let actor = Actor { body: Arc::new(copy_body(&self.own, &donor.body.character, id)), moveset: donor.moveset, character: Some(COPIER) };
         made.push((record, actor.clone()));
         Some(actor)
+    }
+}
+
+/// Tekken Tag's Unknown (character id): she takes other fighters' moves ([`Mimic`]).
+pub const UNKNOWN: i64 = 33;
+
+/// Tekken Tag's Unknown's other movesets: every fighter's, by body (the simulation draws among them), and the one
+/// her body is drawn with.
+#[derive(Clone)]
+pub struct Mimic {
+    assets: Assets,
+    pub forms: Arc<Vec<Option<Arc<Moveset>>>>,
+    shown: i64,
+}
+
+impl Mimic {
+    fn new(assets: &Assets, common: usize, shown: Option<i64>) -> Self {
+        let gd = assets.root.join("gamedata/movesets");
+        let index: serde_json::Value = kumite_sim::data::load(&gd.join("index.json")).unwrap_or_default();
+        let fighters = index["fighters"].as_array().cloned().unwrap_or_default();
+        let forms: Vec<Option<Arc<Moveset>>> = (0..=UNKNOWN as u64)
+            .map(|b| {
+                let file = fighters.iter().find(|f| f["body"].as_u64() == Some(b))?["moveset_file"].as_str()?.to_owned();
+                kumite_sim::dialect::moveset(common, &gd.join(&file)).map(Arc::new).map_err(|e| log::warn!("Unknown's moves {file}: {e:#}")).ok()
+            })
+            .collect();
+        // (a browser fetches the motions she can take while she fights)
+        let lists = forms.iter().flatten().filter_map(|m| m.moveset_id).filter_map(|id| kumite_sim::data::load::<serde_json::Value>(&gd.join(format!("motions_{id:02}.json"))).ok());
+        let files: std::collections::BTreeSet<String> = lists.flat_map(|l| l["motions"].as_array().cloned().unwrap_or_default()).filter_map(|f| f.as_str().map(str::to_owned)).collect();
+        kumite_fs::prefetch(&files.iter().map(|f| assets.root.join("motions").join(f)).collect::<Vec<_>>());
+        Self { assets: assets.clone(), forms: Arc::new(forms), shown: shown.unwrap_or(-1) }
     }
 }
 
@@ -914,7 +948,7 @@ impl Game {
         let rounds = gd.join("rounds.json");
         let rounds = if kumite_fs::exists(&rounds) { Some(bout::RoundRules::load(&rounds)?) } else { None };
         let mut game = Self {
-            fight: Fight::new(data, movesets[0].clone(), movesets[1].clone()),
+            fight: Fight::new(data.clone(), movesets[0].clone(), movesets[1].clone()),
             bodies: [Arc::new(b0), Arc::new(b1)],
             camera: FightCamera::new(camera_data, false, 0, true),
             camera_mode: CameraMode::Fight,
@@ -961,6 +995,7 @@ impl Game {
             face_data: Arc::new(face::FaceData::load(&assets.root.join("gamedata"))),
             face_rand: 1,
             copiers: [None, None],
+            mimics: [None, None],
             copy_seed: 0,
             tag_bench: None,
             rounds,
@@ -974,6 +1009,11 @@ impl Game {
         for i in 0..2 {
             if characters[i] == Some(COPIER) {
                 game.copiers[i] = Some(Copier::new(assets, game.bodies[i].clone(), &index, game.fight.data.tag_moves));
+            }
+            if characters[i] == Some(UNKNOWN) && game.fight.data.tag_moves {
+                let m = Mimic::new(assets, data.common.moves.len(), game.fight.fighters[i].moveset.moveset_id);
+                game.fight.fighters[i].mimic = Some(m.forms.clone());
+                game.mimics[i] = Some(m);
             }
         }
         game.step_camera();
@@ -1157,6 +1197,8 @@ impl Game {
                     f.moveset.fixed.round_start[pick[i].min(1)]
                 }
             };
+            // (Unknown's own, 0x368398 under the team intro's flag: alias 9)
+            let alias = if f.character == Some(UNKNOWN) { 9 } else { alias };
             if f.play_alias(alias) {
                 // 0x368398 under the team intro's flag: the character's frame for the alias (0x3D29E8; 1 for none),
                 // or the motion's frames (record +0x18, a byte) - 90 when shorter than it + 90: its last 90 frames
@@ -1244,6 +1286,35 @@ impl Game {
         }
     }
 
+    /// Unknown (fighter `i`) drawn as the moveset she took (0x36A70C): its motions added to her body, her blades
+    /// shown by it (0x34D108).
+    fn follow_mimic(&mut self, i: usize) {
+        let f = &self.fight.fighters[i];
+        let (Some(m), Some(id)) = (self.mimics[i].as_mut(), f.moveset.moveset_id) else { return };
+        if m.shown == id || f.character != Some(UNKNOWN) {
+            return;
+        }
+        m.shown = id;
+        log::debug!("Unknown {i}: moveset {id} at {}", self.fight.frame);
+        let body = Arc::make_mut(&mut self.bodies[i]);
+        let gd = m.assets.root.join("gamedata/movesets");
+        let list: serde_json::Value = kumite_sim::data::load(&gd.join(format!("motions_{id:02}.json"))).unwrap_or_else(|e| {
+            log::warn!("Unknown's moves {id}: {e:#}");
+            serde_json::Value::Null
+        });
+        for f in list["motions"].as_array().into_iter().flatten().filter_map(|f| f.as_str()) {
+            if body.character.clip(f.trim_end_matches(".glb")).is_some() {
+                continue;
+            }
+            let file = m.assets.root.join("motions").join(f);
+            if let Err(e) = kumite_fs::read(&file).map_err(anyhow::Error::from).and_then(|b| body.character.add_motions(&b)) {
+                log::warn!("{}: {e:#}", file.display());
+            }
+        }
+        body.hidden = blades_hidden(&body.character, id);
+        body.extra = strike_slots(UNKNOWN as u64, id);
+    }
+
     /// The copying character `i` becomes its pool's fighter `k` (for the round about to start).
     pub fn copy_as(&mut self, i: usize, k: usize) {
         let Some(form) = self.copiers[i].as_ref().and_then(|c| c.form(k)) else { return };
@@ -1295,6 +1366,7 @@ impl Game {
         }
         for (i, (f, g)) in self.fight.fighters.iter_mut().zip(guard_input).enumerate() {
             f.guard_input = g; // who is CPU-controlled stays the same
+            f.mimic = self.mimics[i].as_ref().map(|m| m.forms.clone());
             f.max_health = self.max_health[i].map_or_else(|| self.fight.data.max_health_of(self.characters[i], self.handicap[i]), |h| h * kumite_sim::ONE);
             f.character = self.characters[i];
             f.health = match self.start_health[i].take() {
@@ -1553,6 +1625,9 @@ impl Game {
             };
             let active = self.fight.teams.as_ref().map(|t| [t[0].active, t[1].active]);
             self.fight.step_with(pads, &spheres, [&a0 as &dyn Animations, &a1 as &dyn Animations], extra);
+            for i in 0..2 {
+                self.follow_mimic(i);
+            }
             // a tag swap: the bodies follow; the replay ring holds the other body's clips, so it starts again
             let now = self.fight.teams.as_ref().map(|t| [t[0].active, t[1].active]);
             for i in (0..2).filter(|&i| active.zip(now).is_some_and(|(a, b)| a[i] != b[i])) {

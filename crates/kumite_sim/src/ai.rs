@@ -875,9 +875,10 @@ impl Cx<'_> {
         self.data.escapable(self.op_moveset, self.op.alias)
     }
 
-    /// Tekken Tag's tag entries (0x384B80): the tag button's commands, or a swap transition.
+    /// Tekken Tag's tag entries (0x384B80): the tag button's commands, or a swap transition (Unknown's into
+    /// another's moves too: the bit 0x2000).
     fn is_tag(e: &Ent) -> bool {
-        (e.cmd & 0x8000 == 0 && e.cmd & crate::input::TAG_COMMAND != 0) || e.trans & crate::dialect::TRANSITION_SWAP != 0
+        (e.cmd & 0x8000 == 0 && e.cmd & crate::input::TAG_COMMAND != 0) || e.trans & (crate::dialect::TRANSITION_SWAP | crate::dialect::TRANSITION_MORPH) != 0
     }
 
     /// A dash, or a hop move that is neither a throw nor 0x200000 (Tekken Tag's 0x384578 tests the attack word;
@@ -1172,6 +1173,11 @@ pub struct Ai {
     phase: u32,
     tag_wanted: bool,
     behind: bool,
+    /// Unknown's next moves armed (S+0x278: a guard reaction, or her stun recovery 25 in 4096 below difficulty 2),
+    /// the frames until she may ask again (S+0x274) and her ask this frame (0x381278's player +0x12B).
+    morph_armed: bool,
+    morph_wait: i32,
+    morph: bool,
     ring20: VecDeque<Option<Current>>,
     op_prev: Option<Current>,
     list_b: Vec<Ent>,
@@ -1346,6 +1352,9 @@ impl Ai {
             phase: 0,
             tag_wanted: false,
             behind: false,
+            morph_armed: false,
+            morph_wait: 0,
+            morph: false,
             ring20: VecDeque::new(),
             op_prev: None,
             list_b: Vec::new(),
@@ -1419,6 +1428,7 @@ impl Ai {
         self.ring = [None; 8];
         (self.now_n, self.now, self.glatch, self.evade) = (false, false, 0, 0);
         (self.phase, self.tag_wanted, self.behind, self.op_prev, self.delay, self.low_guard, self.lying) = (0, false, false, None, None, -1, 0);
+        (self.morph_armed, self.morph_wait) = (false, 0);
         self.ring20.clear();
         self.list_b.clear();
         self.list_d.clear();
@@ -1605,7 +1615,11 @@ impl Ai {
         };
         self.run(&mut cx);
         self.post(&mut cx);
-        to_pad(self.out, s.facing_right)
+        let mut pad = to_pad(self.out, s.facing_right);
+        if std::mem::take(&mut self.morph) {
+            pad.buttons |= crate::input::MORPH;
+        }
+        pad
     }
 
     /// 0x80056748: stop walking / running / holding.
@@ -1911,6 +1925,10 @@ impl Ai {
         // ---- 4.F stun recovery [0x8005AD58..0x8005AE94]
         if self.m4 & 0xFFFF == 0x4C02 && m.as_ == 0 {
             self.reset_mv();
+            // (Tekken Tag's 0x388E34: Unknown below difficulty 2 arms her next moves, 25 in 4096)
+            if cx.data.ttt && self.difficulty < 2 && cx.me.mimic.is_some() && (cx.rand() & 0xFFF) < 25 {
+                self.morph_armed = true;
+            }
             self.npool = 0;
             self.move_prev = m.id;
             // (Tekken Tag's 0x3835A0 builds without the END link's next move too)
@@ -2144,6 +2162,8 @@ impl Ai {
                 act = n > 0;
             }
             2 => {
+                // (Tekken Tag's 0x389E5C arms Unknown's next moves, whoever guards)
+                self.morph_armed = true;
                 n = self.pool_guard(cx);
                 act = true;
                 if n <= 0 {
@@ -3695,6 +3715,7 @@ impl Ai {
     /// Tekken Tag's bookkeeping beyond Tekken 3's (0x381D30, 0x3827AC): his last 20 attack moves, and whether a tag
     /// is wanted (S+0x3E0) and my life is below my partner's (S+0x3E4), from the team's lives.
     fn ttt_bookkeeping(&mut self, cx: &Cx) {
+        self.morph_wait -= 1;
         if cx.h.id != self.op_prev && cx.h.as_ != 0 {
             if self.ring20.len() >= 20 {
                 self.ring20.pop_front();
@@ -3827,6 +3848,15 @@ impl Ai {
             if n > 0 && (cx.rand() & 0xFFF) < self.p.tag_out_prob && self.pick(cx) >= 0 {
                 return true;
             }
+        } else if !self.tag_wanted && cx.me.mimic.is_some() && self.morph_wait < 0 && self.morph_armed && !cx.me.morph {
+            // 0x38A868: Unknown, armed and her wait over, takes the entries into another's moves (0x384C70) 1 in 4;
+            // else they stay marked for the later picks
+            if self.mark(|c| c.e.trans & crate::dialect::TRANSITION_MORPH != 0) > 0 && (cx.rand() & 0xFFF) < 0x400 {
+                self.morph_armed = false;
+                self.morph_wait = 20 + cx.randint(20);
+                self.pick(cx);
+                return true;
+            }
         }
         if self.lc_c > 0 && self.string_followup(cx) {
             return true;
@@ -3930,6 +3960,11 @@ impl Ai {
     /// played a word a frame. Anything else writes nothing.
     fn cmd_to_pad(&mut self, cx: &Cx, cmd: u32, rec: Option<Rec>) {
         let cmd = cmd & 0xFFFF;
+        // (Tekken Tag's 0x8003, Unknown's: no pad, her ask, 0x381278)
+        if cmd == 0x8003 && cx.ps2 {
+            (self.morph, self.out, self.last_rec) = (true, 0, rec);
+            return;
+        }
         // (Tekken 3's plain commands are below 0x4000; Tekken Tag's 0x381278 adds the tag button, pad 0x4, for bit 14)
         if cmd & 0x8000 == 0 {
             let dir = (1..=9).rev().find(|&n| cmd & (1 << (4 + n)) != 0).unwrap_or(0);

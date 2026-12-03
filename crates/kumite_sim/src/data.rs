@@ -285,6 +285,10 @@ pub enum CancelKind {
     Return,
     Dash,
     Backdash,
+    /// Tekken Tag's 0x8003 (Unknown's): passes when her CPU asked for it (+0x12B) or her player pressed the tag
+    /// button (+0x140, 0x36CCA8).
+    #[serde(rename = "special_8003")]
+    Morph,
     #[serde(other)]
     Other,
 }
