@@ -90,9 +90,24 @@ pub struct TagGame {
 
 impl TagGame {
     pub fn load(assets: &Assets, slots: [Slot; 4], teams: Vec<usize>, ai_data: Arc<AiData>, rounds_to_win: u32) -> Result<Self> {
+        Self::load_with(assets, slots, teams, ai_data, rounds_to_win, [None, None, None, None])
+    }
+
+    /// Load a Tag Brawl, reusing fighters already parsed on a worker (round 24, Design 2):
+    /// a `Some(actor)` entry is used as-is, a `None` entry loads synchronously via
+    /// `Actor::load`, as `load` does. The caller drains the Preloader first and passes
+    /// `None` for fighters that are not ready yet.
+    pub fn load_with(assets: &Assets, slots: [Slot; 4], teams: Vec<usize>, ai_data: Arc<AiData>, rounds_to_win: u32, preloaded: [Option<Actor>; 4]) -> Result<Self> {
         let gd = assets.root.join("gamedata");
         let data = Arc::new(GameData::load(&gd)?);
-        let actors: Vec<Actor> = slots.iter().map(|s| Actor::load(assets, s.record)).collect::<Result<_>>()?;
+        let actors: Vec<Actor> = slots
+            .iter()
+            .enumerate()
+            .map(|(i, s)| match &preloaded[i] {
+                Some(actor) => Ok(actor.clone()),
+                None => Actor::load(assets, s.record),
+            })
+            .collect::<Result<_>>()?;
         let sets: [Arc<kumite_sim::data::Moveset>; 4] = std::array::from_fn(|i| actors[i].moveset.clone());
         let camera_data = Arc::new(CameraData::load(&gd.join("camera.json"))?);
         let ai_rng = ai_data.rng(0x2545_F491, 0);

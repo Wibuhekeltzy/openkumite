@@ -22,7 +22,7 @@
 //! spark (ops 6 / 7) and the red / pink / dust sprites (ops 8 / 9 / 0xA) at a bone.
 
 use crate::{Game, UNITS};
-use glam::Vec3;
+use glam::{Mat4, Vec3};
 use kumite_sim::detmath::DetMath;
 use kumite_sim::MoveEffect;
 use std::collections::{HashMap, VecDeque};
@@ -637,12 +637,20 @@ impl Vfx {
         if let Some(p) = fight.partner.as_deref() {
             actors.push((p, 3, fight.opponent_index(3)));
         }
+        // (the fighters, the extra and the partner, each posed once this step)
+        let poses: Vec<Option<(Vec<Mat4>, Mat4)>> = (0..4).map(|i| game.pose_actor(i)).collect();
+        let posed = |i: usize| poses.get(i).and_then(|p| p.as_ref());
         let spawns = self.step_actors(
             &fight.hits,
             &models,
             &actors,
             eye,
             &|i, node| {
+                // (each actor's pose once a step: the effects' node lookups, the auras and the beam
+                // all showed it three times over; past the four, on demand)
+                if let Some((pose, place)) = posed(i) {
+                    return Some(place.transform_point3(pose.get(node)?.w_axis.truncate()));
+                }
                 let (pose, place) = game.pose_actor(i)?;
                 Some(place.transform_point3(pose.get(node)?.w_axis.truncate()))
             },
@@ -655,15 +663,15 @@ impl Vfx {
         }
         self.auras.clear();
         for &(_, i, _) in &actors {
-            let Some((pose, place)) = game.pose_actor(i) else { continue };
+            let Some((pose, place)) = posed(i) else { continue };
             self.aura(i, models.get(i).copied().unwrap_or(0), &|node, x| Some(place.transform_point3(pose.get(node)?.transform_point3(Vec3::X * x))));
         }
         // Devil's beam (0x378600): from the active window's start to 30 frames past its end, its width narrowing
         self.ribbons.clear();
         self.flares.clear();
         for (i, f) in fight.fighters.iter().enumerate() {
-            let (pose, place) = game.pose(i);
-            let v = crate::volumes(&game.bodies[i], &pose, place);
+            let Some((pose, place)) = posed(i) else { continue };
+            let v = crate::volumes(&game.bodies[i], pose, *place);
             let bones = v.bones;
             let [a0, a1] = f.current_move(&fight.data).active.map(|v| v as i32);
             let (k, n) = (f.frame as i32 - a0, a1 - a0 + 30);

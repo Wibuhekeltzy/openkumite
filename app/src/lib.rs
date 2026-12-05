@@ -58,6 +58,10 @@ mod debug;
 mod demo;
 #[cfg(not(target_arch = "wasm32"))]
 mod direct;
+// (the log file is Android/desktop only — nothing calls this module on the
+// web, so its items would warn as dead there, as `mod touchpad`)
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+mod filelog;
 mod files;
 mod forcerun;
 mod gamedata;
@@ -84,6 +88,10 @@ mod onlinemenu;
 #[cfg(not(target_arch = "wasm32"))]
 mod packs;
 mod practice;
+// (round 20: staged, unwired — the select-stutter wiring waits on the device profiler
+// numbers, so nothing calls it yet; the allow keeps the staged module warning-free)
+#[allow(dead_code)]
+mod preload;
 mod records;
 mod replay;
 mod replay_view;
@@ -112,9 +120,10 @@ use hud::{Hud, HudInfo};
 use kumite_assets::Assets;
 use kumite_game::bout::{Bout, Phase};
 use kumite_game::Game;
-use kumite_render::{Camera, Renderer, SkinVertex, SkinnedModel, StaticMesh, StaticVertex};
+use kumite_render::{off_screen, Camera, Renderer, SkinVertex, SkinnedModel, StaticMesh, StaticVertex};
 use kumite_sim::input::Pad;
 use menu::{FightSetup, Key, Mode, Outcome, Roster, Screen};
+use preload::{default_workers, evict_over_cap, Preloader, WaitGate};
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::Arc;
@@ -175,6 +184,23 @@ struct Scene {
     floor_levels: Option<kumite_assets::FloorLevels>,
     fog: Option<([f32; 3], [f32; 2])>,
     statics: Vec<StaticMesh>,
+    /// The stage's merged statics, when batching is on (round 13: `KUMITE_BATCH` or
+    /// `kumite_batch.txt` at stage load): drawn per blend bucket instead of per-mesh.
+    /// None: every static draws per-mesh. Lives and dies with the scene.
+    batched: Option<kumite_render::batched_statics::BatchedStatics>,
+    /// The strips pass's list (round 25, DeepSeek reply #2 §3): the (base, is_sky, index)
+    /// entries the frame draws, built once at stage load by `rebuild_strips` and read by
+    /// every frame — it depends only on the meshes' `blend`/`late` flags, which are fixed
+    /// at stage load, so the frame no longer rebuilds it from 5616 meshes. `strips_statics`
+    /// is how many of the entries are statics (the first chains, before the sky's): the
+    /// frame passes that prefix when the sky is hidden. Lives and dies with the scene.
+    strips: Vec<(usize, bool, usize)>,
+    strips_statics: usize,
+    /// The batching pixel A/B (round 14): `kumite_batch_ab.txt` existed at stage load —
+    /// render one frame twice (per-mesh, then batched) and log the pixel diff.
+    /// `batch_ab_done` marks it run, once per stage. Lives and dies with the scene.
+    batch_ab: bool,
+    batch_ab_done: bool,
     models: Vec<SkinnedModel>,
     /// Force: the actors' GPU models by (actor, model record), made as bodies come in.
     force_models: Option<std::collections::HashMap<(usize, usize), SkinnedModel>>,
@@ -243,8 +269,10 @@ fn tag_vfx(v: &mut kumite_game::vfx::Vfx, g: &kumite_game::tag::TagGame) {
     let (eye, _, _) = kumite_game::view_camera(&g.camera.view);
     let models: Vec<usize> = g.bodies.iter().map(|b| b.model_record).collect();
     let actors: Vec<(&kumite_sim::Fighter, usize, usize)> = (0..4).map(|i| (&g.melee.actors[i], i, g.melee.facing(i))).collect();
+    // (each actor's pose once a step, as the arcade path's: the node lookups showed it once per node)
+    let poses: Vec<(Vec<glam::Mat4>, glam::Mat4)> = (0..4).map(|i| g.pose(i)).collect();
     let at = |i: usize, node: usize| {
-        let (pose, place) = g.pose(i);
+        let (pose, place) = poses.get(i)?;
         Some(place.transform_point3(pose.get(node)?.w_axis.truncate()))
     };
     let node = |i: usize, name: &str| g.bodies[i].character.nodes.iter().position(|n| n.name == name);
@@ -683,6 +711,14 @@ struct App {
     script: Vec<Pad>,
     p2_script: Vec<Pad>,
     debug: Debug,
+    /// The diagnostic log's menu open (the LOG button on the touchpad;
+    /// round 22, Job 0). Android-only (the menu is Android-only); the
+    /// `allow` keeps the non-Android build warning-free, as `mod touchpad`.
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+    log_menu_open: bool,
+    /// The log menu's last export result (shown until the next export).
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+    log_export_msg: Option<String>,
     egui: Option<EguiLayer>,
     catalog: Catalog,
     ai: Arc<kumite_sim::ai::AiData>,
@@ -760,6 +796,27 @@ struct App {
     setup_clock: Option<u32>,
     /// Force's bosses as loaded (by model record).
     actor_cache: std::cell::RefCell<HashMap<usize, kumite_game::Actor>>,
+    /// The fight preload (round 24, Design 2): the next fight's fighters, parsed on the
+    /// workers from the VS screen on, so the loading screen does not pay the 4-7 s
+    /// `Actor::load` cost. The results drain into `actor_cache` on the main thread (the
+    /// RefCell never crosses threads); `load_inner` uses the cache and falls back to a
+    /// synchronous load for fighters that are not ready yet. Two workers (round 25), so
+    /// the active pair finishes at ~2 s and the bench follows — the active pair is
+    /// requested first, the bench second.
+    fighter_preload: Preloader<usize, anyhow::Result<kumite_game::Actor>>,
+    /// The loading screen's deadline for the fight preload (round 25, Claude reply #8
+    /// §1b): the screen waits while any fight record is pending, but a dead or failed
+    /// worker must not hang the fight forever — after 20 s the fight loads synchronously.
+    preload_gate: preload::WaitGate,
+    /// The App's epoch (round 25): the `WaitGate`'s clock — `started.elapsed()` is the
+    /// `now` it is asked about. `last` is a per-frame clock, not an epoch, so it cannot
+    /// serve here.
+    started: Instant,
+    /// Fight records whose preload failed or panicked (round 25, Claude reply #8 §1):
+    /// never re-requested — a permanently failed record would otherwise be re-queued
+    /// every fight. The synchronous fallback in `load_actor` still loads it, so a stale
+    /// entry only costs a missed preload (cleared by restarting the app).
+    failed: HashSet<usize>,
     /// The signalling server for rooms (`--signal`, else the default).
     signal: String,
     /// ONLINE's screen as it was when the match began: where the match (or a disconnect) comes back to.
@@ -841,27 +898,55 @@ struct Moving {
 }
 
 enum MovingKind {
-    /// Turned about `pivot` along `axis`, `rate` radians a frame, from the vertices as they were made.
-    Spin { vertices: Vec<StaticVertex>, pivot: glam::Vec3, axis: glam::Vec3, rate: f32, period: Option<u32> },
+    /// Turned about `pivot` along `axis`, `rate` radians a frame, from the vertices as they were made — the
+    /// turn now lives in the shader ([`Renderer::spin_mesh`]), so no vertex list is kept here.
+    Spin { pivot: glam::Vec3, axis: glam::Vec3, rate: f32, period: Option<u32> },
     /// Its pictures, each shown for `step` frames.
     Frames { textures: Vec<Arc<kumite_render::Texture>>, step: u32 },
     /// Placed by its chain of joints (from its own axes, `vertices`), then by `place` (the stage's placement).
     Track { vertices: Vec<StaticVertex>, chain: Vec<kumite_assets::Joint>, place: glam::Mat4 },
 }
 
+/// A Spin mesh's turn as one matrix: the rotation about `pivot` along `axis` by `rate` radians a frame, at
+/// `frame` (modulo `period`), as the shader turns its vertices by — the same turn the CPU used to bake into
+/// the vertices (a turn's remainder, so the angle stays small).
+fn spin_matrix(pivot: glam::Vec3, axis: glam::Vec3, rate: f32, frame: u64, period: Option<u32>) -> glam::Mat4 {
+    let frame = period.map_or(frame, |p| frame % u64::from(p));
+    let turn = glam::Quat::from_axis_angle(axis, (f64::from(rate) * frame as f64).rem_euclid(std::f64::consts::TAU) as f32);
+    glam::Mat4::from_translation(pivot) * glam::Mat4::from_quat(turn) * glam::Mat4::from_translation(-pivot)
+}
+
 impl Scene {
+    /// Rebuild the strips list from the stage's statics and sky (round 25, DeepSeek reply
+    /// #2 §3): call it once the two Vecs are final — at the end of `stage_scene_with`,
+    /// and after any later push to `sky` (`scene_props`, the Bowl's ball/pins/deck).
+    /// Batching never invalidates it: `build_batches` keeps separate batch buffers and
+    /// does not touch these Vecs or any `blend`/`late` flag.
+    fn rebuild_strips(&mut self) {
+        self.strips_statics = kumite_render::build_strips(&self.statics, &self.sky, &mut self.strips);
+    }
+
     /// The stage's moving meshes as they are now.
     /// shortcut: by the game's steps since the stage was loaded (held through a pause), not the fight's frames: they
     /// do not follow a replay's seeking; upgrade: the fight's frame counter.
     fn animate(&mut self, r: &Renderer) {
         let frame = self.frame;
-        // (the camera's turn about y: what King's clouds turn from)
-        let inv = self.view_proj.inverse();
-        let to = inv.project_point3(glam::Vec3::Z) - inv.project_point3(glam::Vec3::ZERO);
-        let places = self.objects.as_ref().map(|m| m.places(to.x.atan2(to.z))).unwrap_or_default();
-        let fades: HashMap<String, f32> = places.iter().map(|(n, _, f)| (n.clone(), *f)).collect();
-        let over: HashMap<String, glam::Mat4> = places.into_iter().map(|(n, m, _)| (n, m)).collect();
-        let shears: HashMap<String, glam::Vec3> = self.objects.as_ref().map(|m| m.shears().into_iter().collect()).unwrap_or_default();
+        // (only the Track meshes read these: the places from the arena's objects, their fades and
+        // shears — three HashMaps built every frame before, even on stages with no Track mesh)
+        let has_track = self.moving.iter().any(|m| matches!(m.kind, MovingKind::Track { .. }));
+        let (fades, over, shears): (HashMap<String, f32>, HashMap<String, glam::Mat4>, HashMap<String, glam::Vec3>) = if has_track {
+            // (the camera's turn about y: what King's clouds turn from)
+            let inv = self.view_proj.inverse();
+            let to = inv.project_point3(glam::Vec3::Z) - inv.project_point3(glam::Vec3::ZERO);
+            let places = self.objects.as_ref().map(|m| m.places(to.x.atan2(to.z))).unwrap_or_default();
+            (
+                places.iter().map(|(n, _, f)| (n.clone(), *f)).collect(),
+                places.into_iter().map(|(n, m, _)| (n, m)).collect(),
+                self.objects.as_ref().map(|m| m.shears().into_iter().collect()).unwrap_or_default(),
+            )
+        } else {
+            (HashMap::new(), HashMap::new(), HashMap::new())
+        };
         // (Tekken Tag's texture channels: the frame's texels into their texture's rectangle when it changes)
         for (c, texture, frames, shown) in &mut self.channels {
             let k = match c.channel {
@@ -874,15 +959,16 @@ impl Scene {
                 *shown = Some(k);
             }
         }
+        // (one scratch for the moved vertices, reused for every moving mesh: a fresh Vec per mesh per
+        // frame before, plus move_mesh's own fresh positions Vec)
+        let mut moved: Vec<StaticVertex> = Vec::new();
         for m in &self.moving {
             let Some(mesh) = self.sky.get_mut(m.mesh) else { continue };
             match &m.kind {
-                MovingKind::Spin { vertices, pivot, axis, rate, period } => {
-                    let frame = period.map_or(frame, |p| frame % u64::from(p));
-                    // (the angle kept small: a turn's remainder)
-                    let turn = glam::Quat::from_axis_angle(*axis, (f64::from(*rate) * frame as f64).rem_euclid(std::f64::consts::TAU) as f32);
-                    let moved: Vec<StaticVertex> = vertices.iter().map(|v| StaticVertex { pos: (*pivot + turn * (glam::Vec3::from(v.pos) - *pivot)).to_array(), ..*v }).collect();
-                    r.move_mesh(mesh, &moved);
+                MovingKind::Spin { pivot, axis, rate, period } => {
+                    // (the turn as one matrix: the shader turns the mesh's vertices by it, and the sort turns
+                    // its positions by it — the vertices themselves are never rewritten now)
+                    r.spin_mesh(mesh, spin_matrix(*pivot, *axis, *rate, frame, *period));
                 }
                 MovingKind::Frames { textures, step } => {
                     if let Some(t) = textures.get((frame / u64::from(*step)) as usize % textures.len().max(1)) {
@@ -897,7 +983,9 @@ impl Scene {
                         (None, _) => frame,
                         (Some(k), Some(ko)) if Some(k) == self.way => (frame - ko).min(chain[0].translations.len().saturating_sub(2) as u64),
                         _ => {
-                            r.move_mesh(mesh, &vertices.iter().map(|v| StaticVertex { pos: [0.0; 3], ..*v }).collect::<Vec<_>>());
+                            moved.clear();
+                            moved.extend(vertices.iter().map(|v| StaticVertex { pos: [0.0; 3], ..*v }));
+                            r.move_mesh(mesh, &moved);
                             continue;
                         }
                     };
@@ -906,12 +994,11 @@ impl Scene {
                     let k = chain.last().and_then(|j| fades.get(&j.name)).copied().unwrap_or(1.0);
                     // (a swaying lantern: sheared in its own axes by its height)
                     let shear = chain.last().and_then(|j| shears.get(&j.name)).copied().unwrap_or(glam::Vec3::ZERO);
-                    let moved: Vec<StaticVertex> = (vertices.iter())
-                        .map(|v| {
-                            let p = glam::Vec3::from(v.pos);
-                            StaticVertex { pos: m.transform_point3(p + shear * p.y).to_array(), color: v.color.map(|c| c * k), ..*v }
-                        })
-                        .collect();
+                    moved.clear();
+                    moved.extend(vertices.iter().map(|v| {
+                        let p = glam::Vec3::from(v.pos);
+                        StaticVertex { pos: m.transform_point3(p + shear * p.y).to_array(), color: v.color.map(|c| c * k), ..*v }
+                    }));
                     r.move_mesh(mesh, &moved);
                 }
             }
@@ -932,7 +1019,18 @@ impl Scene {
             let Some(&clip) = clips.get(&motion) else { continue };
             let place = glam::Mat4::from_rotation_translation(glam::Quat::from_rotation_y(heading.to_radians()), at + arena);
             let corners = (0..8).map(|k| glam::Vec3::select(glam::BVec3::new(k & 1 != 0, k & 2 != 0, k & 4 != 0), *hi, *lo));
-            p.hidden.set(cut.is_some_and(|(eye, forward, d)| corners.map(|c| place.transform_point3(c)).all(|c| (c - eye).dot(forward) < d)));
+            // (and one the camera cannot see is not posed, skinned or drawn: its bind-pose box dilated by half a
+            // metre, a limb's swing past it, through the arena's view — the view here is the frame's, set just
+            // before this call; the smooth camera lags it by at most a frame's move, inside the half metre)
+            let seen = {
+                let m = glam::Vec3::splat(0.5);
+                let arena_place = glam::Mat4::from_rotation_translation(glam::Quat::from_rotation_y(heading.to_radians()), at);
+                !off_screen([*lo - m, *hi + m], arena_place, self.view_proj)
+            };
+            p.hidden.set(!seen || cut.is_some_and(|(eye, forward, d)| corners.map(|c| place.transform_point3(c)).all(|c| (c - eye).dot(forward) < d)));
+            if p.hidden.get() {
+                continue;
+            }
             // (0x3D9AA8: the root's motion times the model's scale)
             let mut pose = ch.pose(clip, f, false);
             let root = ch.nodes.iter().position(|n| n.parent.is_none()).and_then(|k| pose.get(k)).map_or(glam::Vec3::ZERO, |m| m.w_axis.truncate());
@@ -951,7 +1049,14 @@ impl App {
     }
 
     /// Load characters + stage and build the bout (sandbox when `setup` is None).
+    /// Load the fight (after the VS screen) — the VS→fight transition, where the ~10 s ANR stall
+    /// sits. The whole load runs inside a named watchdog phase; the sub-steps below name their
+    /// own phases, so logcat says which one the main thread was in. (Round 21.)
     fn load(&mut self, r: &Renderer, setup: Option<FightSetup>, ladder: Vec<usize>) -> Result<()> {
+        kumite_render::watchdog::scope("load-fight", || self.load_inner(r, setup, ladder))
+    }
+
+    fn load_inner(&mut self, r: &Renderer, setup: Option<FightSetup>, ladder: Vec<usize>) -> Result<()> {
         self.history.clear();
         let setup_partners = setup.as_ref().and_then(|s| s.partners);
         let (models, stage) = match &setup {
@@ -966,7 +1071,11 @@ impl App {
             None => (self.models, self.stage),
         };
         let t = Instant::now();
-        let mut game = Game::load(&self.assets, models)?;
+        // (round 24, Design 2: the fighters the worker finished go in preloaded; the rest
+        // load synchronously, as before — `load_fight` already waited for the pending ones,
+        // so a synchronous load here is only a fighter that failed or was never requested)
+        let preloaded = [self.cached_actor(models[0]), self.cached_actor(models[1])];
+        let mut game = kumite_render::watchdog::scope("load-fighters", || Game::load_with(&self.assets, models, preloaded))?;
         // (an arcade arena or Tekken Ball's court in Tekken Tag: the camera row and floor sounds of the arena it stands in)
         let court = self.roster.ttt.as_ref().is_some_and(|d| d.ball == Some(stage));
         let arena = if self.ttt_arcade(stage).is_some() || court { ttt::ARCADE_STAND_IN } else { stage };
@@ -985,7 +1094,7 @@ impl App {
                 game = game.with_intro(v, true);
             }
             if let Some(p) = self.tag_models {
-                game.start_tag([kumite_game::Actor::load(&self.assets, p[0])?, kumite_game::Actor::load(&self.assets, p[1])?]);
+                game.start_tag([self.load_actor(p[0])?, self.load_actor(p[1])?]);
             }
         }
         // Tekken Tag's front end: the run's tag partners, its rules (OPTIONS' FIGHT COUNT and ROUND TIME), the health
@@ -996,7 +1105,7 @@ impl App {
             let model = |(c, k): (usize, usize)| self.roster.characters.get(c).and_then(|ch| ch.costumes.get(k).or(ch.costumes.first())).copied().unwrap_or(0);
             if let Some(b) = run.bench() {
                 (game.tag_carry, game.solo) = (run.carry, run.solo());
-                game.start_tag([kumite_game::Actor::load(&self.assets, model(b[0]))?, kumite_game::Actor::load(&self.assets, model(b[1]))?]);
+                game.start_tag([self.load_actor(model(b[0]))?, self.load_actor(model(b[1]))?]);
             }
             let (r, clock) = run.rules(&d.round_frames);
             game.round_frames = clock.unwrap_or(u32::MAX / 2);
@@ -1013,10 +1122,14 @@ impl App {
             id as i64 == kumite_game::COPIER && s.stage == self.roster.home_stage(id, s.players[1].1)
         });
         let practice = self.roster.ttt.is_some() && setup.as_ref().is_some_and(|s| s.mode == Mode::Practice);
-        let mut scene = self.stage_scene_with(r, stage, hidden, practice, &|p| p);
+        let mut scene = kumite_render::watchdog::scope("stage-load", || self.stage_scene_with(r, stage, hidden, practice, &|p| p));
         game.fight.walls = scene.walls.clone();
-        scene.models = skinned_models(r, &game);
-        scene.bench = game.tag_bench.iter().flatten().map(|a| skinned_body(r, &a.body)).collect();
+        // (round 21: the skinned models are built inside the named phase, but the binding is
+        // `skinned`, not `models` — `models` is the [usize; 2] record ids the roster lookups
+        // and HudInfo below need, and rebinding it to the Vec<SkinnedModel> broke them)
+        let (skinned, bench) = kumite_render::watchdog::scope("skinned-models", || (skinned_models(r, &game), game.tag_bench.iter().flatten().map(|a| skinned_body(r, &a.body)).collect::<Vec<_>>()));
+        scene.models = skinned;
+        scene.bench = bench;
         // Ball 2 ON 2: the four drawn as Force's actors (a GPU model per actor's body)
         if setup.as_ref().is_some_and(|s| s.partners.is_some()) {
             scene.models.clear();
@@ -1071,8 +1184,8 @@ impl App {
                     let ch = &self.roster.characters[p.0.min(self.roster.characters.len() - 1)];
                     ch.costumes[p.1.min(ch.costumes.len() - 1)]
                 };
-                let partner = kumite_game::Actor::load(&self.assets, record(partners.partners[0]))?;
-                let extra = kumite_game::Actor::load(&self.assets, record(partners.partners[1]))?;
+                let partner = self.load_actor(record(partners.partners[0]))?;
+                let extra = self.load_actor(record(partners.partners[1]))?;
                 game.ball_team = Some([partner, extra]);
                 game.ball_team_human = [partners.seats[3].is_some(), partners.seats[2].is_some()];
             }
@@ -1587,6 +1700,37 @@ impl App {
         self.roster.ttt.as_ref().and_then(|_| ttt::arcade_file(stage))
     }
 
+    /// Whether a stage mesh of `blend` with these converted vertices goes into the batcher, and
+    /// whether it is a floor-cell mesh. Only blend 0 (opaque) and 4 (cut-out) batch
+    /// (`static_batch::batchable`); a floor-cell mesh (any vertex's `cell.w > 0.5`) batches too
+    /// and its batch is never culled — the shader moves its vertices by whole windows, so a
+    /// batch's bounds would misjudge it (the same cell test `static_mesh` uses). Round 23: every
+    /// stage mesh on device has `cell.w > 0.5`, so excluding floor-cell meshes emptied the
+    /// batcher entirely (0 meshes in, 0 batches out, on every stage) while the stage held
+    /// thousands of meshes.
+    fn batch_cells(blend: u8, vertices: &[kumite_render::StaticVertex]) -> Option<bool> {
+        if !kumite_render::static_batch::batchable(blend, false, false, false) {
+            return None;
+        }
+        Some(vertices.iter().any(|v| v.cell[3] > 0.5))
+    }
+
+    /// The batch grid cell size for a stage load (round 24, from Claude's reply #7): a batch
+    /// holding a floor-cell mesh is never culled — its bounds do not cover where the shader
+    /// moves it — so spatial tiles buy nothing and only add draw calls. When every input is a
+    /// floor-cell mesh (every stage on device: all 5616 of stage 0's meshes have cells == true),
+    /// use one tile (a huge finite cell size), so each material key becomes one batch per
+    /// 65,535 vertices instead of one per tile. (A huge size still splits a key in two when
+    /// its meshes straddle x/z = 0 — floor(-ε) is -1 — so "one tile" is at most two cells
+    /// per key; that is ~74 batches for stage 0, not thousands.)
+    fn batch_cell_size(all_cells: bool, bounds: &[[glam::Vec3; 2]], tiles: f32) -> f32 {
+        if all_cells {
+            1.0e9
+        } else {
+            kumite_render::static_batch::auto_cell_size(bounds, tiles)
+        }
+    }
+
     /// A stage's meshes and the effect atlas (no fighters yet).
     fn stage_scene(&self, r: &Renderer, stage: usize) -> Scene {
         self.stage_scene_with(r, stage, false, false, &|p| p)
@@ -1634,6 +1778,11 @@ impl App {
             fog: None,
             floor_period: None,
             statics: vec![],
+            batched: None,
+            strips: Vec::new(),
+            strips_statics: 0,
+            batch_ab: false,
+            batch_ab_done: false,
             models: vec![],
             force_models: None,
             bench: vec![],
@@ -1710,7 +1859,7 @@ impl App {
                 let moving = |(mesh, m): (usize, &kumite_assets::Mesh)| {
                     let kind = match m.motion.clone()? {
                         kumite_assets::Motion::Spin { pivot, axis, rate, period } => {
-                            MovingKind::Spin { vertices: conv(m), pivot: place(pivot), axis: (place(pivot + axis) - place(pivot)).normalize_or_zero(), rate, period }
+                            MovingKind::Spin { pivot: place(pivot), axis: (place(pivot + axis) - place(pivot)).normalize_or_zero(), rate, period }
                         }
                         kumite_assets::Motion::Frames { frames, step } => MovingKind::Frames { textures: tex.get(m.texture..m.texture + frames)?.to_vec(), step },
                         kumite_assets::Motion::Track(chain) => {
@@ -1774,7 +1923,125 @@ impl App {
                     scene.moving.clear();
                     scene.strip = Some(*at);
                 }
-                scene.statics = st.meshes.iter().map(|m| r.static_mesh(&conv(m), &m.indices, tex[m.texture].clone()).blended(m.blend)).collect();
+                // (the converted vertices, kept alive for the batching inputs below: the
+                // inputs borrow them, and the batches copy them into GPU buffers)
+                let convs: Vec<Vec<StaticVertex>> = st.meshes.iter().map(conv).collect();
+                scene.statics = st.meshes.iter().zip(&convs).map(|(m, v)| r.static_mesh(v, &m.indices, tex[m.texture].clone()).blended(m.blend)).collect();
+                // (round 13: gated static batching. The batches replace the per-mesh draw
+                // for blend 0/4 statics in the main, floor-shadow and glow-depth passes;
+                // the glow colour pass and the strips still draw each mesh individually
+                // from its own buffers)
+                // (Android cannot set environment variables: a kumite_batch.txt in the save
+                // dir configures it there. Wasm has no save dir: env only. Round 14: the
+                // flag's VALUE is the config — `tiles=256 maxverts=30000 nohazards`, or
+                // `on`/empty for the defaults; an invalid value warns and leaves batching
+                // off, so a typo cannot silently enable the defaults. Round 18: batching
+                // is ON by default — the device verdict (beach 7320 calls, harbor 3883)
+                // is call-bound and the user cannot set the flag on Android — so no flag
+                // means the empty config, which parses to the defaults with batching on;
+                // `off` in the flag is the escape hatch back to per-mesh drawing.)
+                #[cfg(not(target_arch = "wasm32"))]
+                let batch_text = std::env::var("KUMITE_BATCH").ok().or_else(|| std::fs::read_to_string(save::save_dir().join("kumite_batch.txt")).ok());
+                #[cfg(target_arch = "wasm32")]
+                let batch_text = std::env::var("KUMITE_BATCH").ok();
+                if let Some(text) = batch_text.or_else(|| Some(String::new())) {
+                    match kumite_render::static_batch::BatchConfig::parse(&text) {
+                        Ok(cfg) if cfg.enabled => {
+                            let mut inputs = Vec::new();
+                            let mut input_statics: Vec<usize> = Vec::new();
+                            for (i, ((m, v), s)) in st.meshes.iter().zip(&convs).zip(&scene.statics).enumerate() {
+                                // statics only: static_mesh sets sorted=None, spin=None, late=false,
+                                // first=false by construction (sky meshes use sorted_mesh, and only
+                                // they ever move) — so only blend decides here. A floor-cell mesh
+                                // batches too (round 23: every stage mesh on device has cell.w > 0.5,
+                                // so excluding them emptied the batcher entirely); its batch is never
+                                // culled, because its vertices are moved by whole windows and a batch's
+                                // bounds would misjudge it. Flat is fine: it only gates the glow colour
+                                // pass, which never sees blend 0/4.
+                                let Some(cells) = Self::batch_cells(m.blend, v) else { continue };
+                                inputs.push(kumite_render::batched_statics::BatchInput {
+                                    texture: &tex[m.texture],
+                                    blend: m.blend,
+                                    flags: 0,
+                                    cells,
+                                    bounds: s.bounds(),
+                                    vertices: v,
+                                    indices: Some(&m.indices),
+                                });
+                                input_statics.push(i);
+                            }
+                            let bounds: Vec<[glam::Vec3; 2]> = inputs.iter().map(|i| i.bounds).collect();
+                            let limits = cfg.limits(Self::batch_cell_size(!inputs.is_empty() && inputs.iter().all(|i| i.cells), &bounds, cfg.tiles));
+                            // (the build runs on the phone CPU during a load screen: time it, so a
+                            // slow hazard sweep shows up in logcat; wasm has no Instant)
+                            #[cfg(not(target_arch = "wasm32"))]
+                            let t0 = std::time::Instant::now();
+                            match kumite_render::watchdog::scope("build-batches", || r.build_batches(&inputs, limits, cfg.hazards)) {
+                                Ok(bs) => {
+                                    for (k, &si) in input_statics.iter().enumerate() {
+                                        if bs.batched[k] {
+                                            scene.statics[si].set_batched(true);
+                                        }
+                                    }
+                                    scene.batched = Some(bs);
+                                }
+                                Err(e) => log::warn!("stage {stage}: static batching failed ({e:?}): drawing per-mesh"),
+                            }
+                            #[cfg(not(target_arch = "wasm32"))]
+                            log::info!("static batching: built in {:.1} ms (tiles {}, maxverts {}, hazards {})", t0.elapsed().as_secs_f64() * 1e3, cfg.tiles, cfg.max_vertices, cfg.hazards);
+                        }
+                        // (off in the flag: per-mesh drawing, nothing to build)
+                        Ok(_) => {}
+                        Err(e) => log::warn!("kumite_batch: {e}; batching stays off"),
+                    }
+                }
+                // (round 14: the batching pixel A/B — kumite_batch_ab.txt in the save dir
+                // renders one frame twice (per-mesh, then batched) and logs the pixel diff;
+                // it needs batching on, or there is nothing to compare. Round 18: the A/B
+                // now runs automatically whenever batching is on — the user cannot create
+                // the flag file on Android, and the diff is the check that batching did
+                // not change the picture; the file stays as an extra trigger.)
+                #[cfg(not(target_arch = "wasm32"))]
+                let ab_file = save::save_dir().join("kumite_batch_ab.txt").exists();
+                #[cfg(target_arch = "wasm32")]
+                let ab_file = false;
+                scene.batch_ab = ab_file || scene.batched.is_some();
+                if ab_file && scene.batched.is_none() {
+                    log::warn!("kumite_batch_ab.txt exists but batching is off; the pixel A/B needs kumite_batch.txt too");
+                }
+                // (round 21: whether the live frame gets the batches — the stage-load line
+                // that decides the batching-engagement question)
+                log::info!("stage {stage}: live frames batched: {}", scene.batched.is_some());
+                // (round 14: the vertex ranges for the packing question — the normal meshes
+                // and the floor-cell meshes separately, so the cell cost does not hide in
+                // the first set. StaticVertex's fields are the analyser's inputs, verbatim.)
+                let (normal, cells): (Vec<_>, Vec<_>) = convs.iter().partition(|v| !v.iter().any(|x| x.cell[3] > 0.5));
+                log::info!(
+                    "stage {stage}: {}",
+                    kumite_render::watchdog::scope("vertex-stats", || kumite_render::vertex_stats::analyze(normal.iter().flat_map(|v| v.iter()).map(|v| kumite_render::vertex_stats::VertexRef {
+                        pos: v.pos,
+                        uv: v.uv,
+                        color: v.color,
+                        cell: v.cell,
+                        normal: v.normal
+                    })))
+                    .summary()
+                );
+                log::info!(
+                    "stage {stage}: cells: {}",
+                    kumite_render::watchdog::scope("vertex-stats", || kumite_render::vertex_stats::analyze(cells.iter().flat_map(|v| v.iter()).map(|v| kumite_render::vertex_stats::VertexRef {
+                        pos: v.pos,
+                        uv: v.uv,
+                        color: v.color,
+                        cell: v.cell,
+                        normal: v.normal
+                    })))
+                    .summary()
+                );
+                // (round 12: the material histogram for the batching question — if a stage shows thousands of
+                // distinct keys, batching will not help until textures are atlased)
+                let hist = kumite_render::static_batch::key_histogram(st.meshes.iter().map(|m| (m.texture as u64) << 8 | u64::from(m.blend)));
+                log::info!("stage {stage}: {} meshes, {} material keys; top: {:?}", st.meshes.len(), hist.len(), &hist[..hist.len().min(8)]);
                 log::info!("stage {stage}: {}", st.name);
             }
             Err(e) => {
@@ -1782,6 +2049,9 @@ impl App {
                 scene.statics.push(checker_floor(r));
             }
         }
+        // (round 25: the strips list is built once here — the statics and sky are final,
+        // so the frame reads it instead of rebuilding it from 5616 meshes.)
+        scene.rebuild_strips();
         scene
     }
 
@@ -2090,6 +2360,11 @@ impl App {
 
     /// One fixed 60 Hz logic step.
     fn step(&mut self) {
+        // (the profiler's "step" phase: the logic work before the draw — the
+        // swaying nodes' poses, the arena, the HUD — no-op unless profiling)
+        if let Some(r) = self.renderer.as_mut() {
+            r.mark_phase("step");
+        }
         let thunder = self.step_arena(self.game_paused() || self.ending_hold > 0);
         // (arena 4's thunder, 0x374D30)
         if let (Some(audio), Some(sound)) = (self.audio.as_mut(), self.sound.as_ref()) {
@@ -2101,6 +2376,10 @@ impl App {
         if let Some(why) = save::take_failure() {
             self.debug.say(why);
         }
+        // (round 24, Design 2: the fight preload, drained every frame — a finished fighter
+        // goes into `actor_cache` on the main thread, a failed one is logged and the fight
+        // falls back to a synchronous load for it, so a bad job never blocks the load)
+        self.drain_fighter_preload();
         // a fight whose files were still arriving: started once all are here
         if let Some(w) = self.waiting.take() {
             match w {
@@ -2317,7 +2596,21 @@ impl App {
             match (&*screen, self.roster.ttt.as_deref()) {
                 (Screen::Ttt(f), Some(d)) if matches!(f.page, ttt::Page::Select(_)) => {
                     if let ttt::Page::Select(s) = &f.page {
-                        self.posers.step(&self.assets, d, &self.roster, s);
+                        // (the profiler's "select-load" phase: the select
+                        // characters' synchronous load — model + motion GLB
+                        // parses, lift sweep, room — no-op unless profiling)
+                        if let Some(r) = self.renderer.as_mut() {
+                            r.mark_phase("select-load");
+                        }
+                        // (round 22: the watchdog names this phase too — the select
+                        // stutter's Phase 1 (model + motion GLB parses, lift sweep,
+                        // room) is synchronous here, and the scope logs it when it
+                        // costs 100 ms+, the same evidence the select-gpu scope gives
+                        // for Phase 2. The mark above stays: the profiler's phase.)
+                        kumite_render::watchdog::scope("select-load", || self.posers.step(&self.assets, d, &self.roster, s));
+                        if let Some(r) = self.renderer.as_mut() {
+                            r.mark_phase("step");
+                        }
                     }
                 }
                 _ if !self.posers.shown.is_empty() => {
@@ -4657,6 +4950,11 @@ impl App {
             });
             out.push((k, meshes.collect()));
         }
+        // (round 25: the ending's props went onto the scene's sky after stage load — the
+        // strips list is rebuilt, so the frame draws them.)
+        if let Some(stage) = self.scene.as_mut() {
+            stage.rebuild_strips();
+        }
         out
     }
 
@@ -4776,6 +5074,9 @@ impl App {
                 audio.music(juke.or(sound.arena_music(kumite_game::bowl::ARENA)));
             }
             log::info!("Tekken Bowl: {} player(s)", players.len());
+            // (round 25: the ball, pins and deck went onto the stage's sky after stage
+            // load — the strips list is rebuilt, so the frame draws them.)
+            stage.rebuild_strips();
             self.scene = Some(stage);
             // (the effects' atlas, for the hall's smoke and SPECIAL EFFECTS' burst)
             self.vfx = Some(kumite_game::vfx::Vfx::new(&self.assets));
@@ -4978,7 +5279,110 @@ impl App {
         let bench = self.ttt_run.as_ref().and_then(|r| r.bench());
         let stage = self.ttt_run.as_ref().map(|r| r.card());
         let extra = Box::new(menu::VsExtra { humans, teams, force, bench, stage });
-        self.screen = Some(Screen::Versus { setup, ladder, frame: 0, number, extra });
+        self.screen = Some(Screen::Versus { setup: setup.clone(), ladder, frame: 0, number, extra });
+        // (round 24, Design 2: the fight's fighters, parsed on the workers from the VS
+        // screen on, so the loading screen does not pay the 4-7 s `Actor::load` cost. The
+        // active pair is requested first, the bench second — two workers (round 25) run
+        // them in parallel, and the VS screen is 240 frames, so the active pair is the
+        // one that must finish. `request_fighters` also drops any pending job whose
+        // record is not wanted, so an abandoned fight does not clog the queue.)
+        let records = self.fight_records(&setup);
+        self.request_fighters(&records);
+    }
+
+    /// The model records a fight will load (round 24, Design 2): the active pair from
+    /// the setup plus the run's tag bench, if any. The record mapping is `load_inner`'s,
+    /// for every valid pick (the select and the run guarantee costume < costumes.len(),
+    /// so the clamp and the or-first agree). Ball's partners (round 25, Claude reply #8
+    /// §1): `load_inner` loads them synchronously inside `load-fight`, ~2 s each, so
+    /// they are requested here too — the same condition as `load_inner` (Ball mode,
+    /// ball data present, partners set). `tag_models` is NOT here: it is used only when
+    /// the setup is None (the sandbox/attract path, no VS screen and no `start_fight`),
+    /// so there is no fight to request it for.
+    fn fight_records(&self, setup: &FightSetup) -> Vec<usize> {
+        let model = |(c, k): (usize, usize)| self.roster.characters.get(c).and_then(|ch| ch.costumes.get(k).or(ch.costumes.first())).copied().unwrap_or(0);
+        let mut records = vec![model(setup.players[0]), model(setup.players[1])];
+        if let Some(b) = self.ttt_run.as_ref().and_then(|r| r.bench()) {
+            records.push(model(b[0]));
+            records.push(model(b[1]));
+        }
+        if setup.mode == Mode::Ball && self.roster.ball.is_some() {
+            if let Some(p) = setup.partners.as_ref() {
+                records.push(model(p.partners[0]));
+                records.push(model(p.partners[1]));
+            }
+        }
+        records
+    }
+
+    /// Request only `wanted` (round 25, Claude reply #8 §1a, adapted): drop any pending
+    /// job whose record is not wanted, then queue the rest. The caller's list must
+    /// already be in priority order (the active pair first, the bench second) — the
+    /// Preloader's jobs cannot be reordered. On wasm this is a no-op: `poll_one` runs
+    /// jobs synchronously there, so requesting here would run all four `Actor::load`s
+    /// in one frame on the VS screen; the fight loads synchronously on the loading
+    /// screen instead, which is the right place.
+    fn request_fighters(&mut self, wanted: &[usize]) {
+        if cfg!(target_arch = "wasm32") {
+            return;
+        }
+        self.fighter_preload.retain(|k| wanted.contains(k));
+        for &record in wanted {
+            self.request_fighter(record);
+        }
+    }
+
+    /// Request one fighter's `Actor::load` on the worker (round 24, Design 2): a no-op
+    /// if the record is already in `actor_cache` or already requested. `Assets` is cheaply
+    /// Cloneable, so the worker owns its own copy; the `Actor` comes back over the channel
+    /// and is inserted into the cache on the main thread (the RefCell never crosses threads).
+    /// A record that failed before is not re-requested (round 25): `load_actor`'s
+    /// synchronous fallback still loads it.
+    fn request_fighter(&mut self, record: usize) {
+        if self.failed.contains(&record) || self.actor_cache.borrow().contains_key(&record) || self.fighter_preload.is_pending(&record) {
+            return;
+        }
+        let assets = self.assets.clone();
+        self.fighter_preload.request(record, move || kumite_game::Actor::load(&assets, record));
+    }
+
+    /// Drain the finished fight preloads into `actor_cache` (round 24, Design 2): every
+    /// frame, on the VS and loading screens. A job that panicked or errored is logged and
+    /// dropped — the fight loads that fighter synchronously instead, so a bad job never
+    /// blocks the load — and its record goes into `failed`, so it is not re-requested
+    /// every fight (round 25).
+    fn drain_fighter_preload(&mut self) {
+        while let Some((record, result)) = self.fighter_preload.poll_one() {
+            match result {
+                Some(Ok(actor)) => {
+                    self.actor_cache.borrow_mut().insert(record, actor);
+                }
+                Some(Err(e)) => {
+                    log::warn!("fighter preload: record {record} failed: {e:#}");
+                    self.failed.insert(record);
+                }
+                None => {
+                    log::warn!("fighter preload: record {record}'s job panicked");
+                    self.failed.insert(record);
+                }
+            }
+        }
+    }
+
+    /// A fighter already parsed on the worker (round 24, Design 2): cloned out of
+    /// `actor_cache`, so the cache keeps it for later fights too.
+    fn cached_actor(&self, record: usize) -> Option<kumite_game::Actor> {
+        self.actor_cache.borrow().get(&record).cloned()
+    }
+
+    /// A fighter, preloaded if the worker finished it, else loaded synchronously
+    /// (round 24, Design 2): the fallback for a fighter that was not requested, not
+    /// ready yet, or whose job failed.
+    fn load_actor(&self, record: usize) -> Result<kumite_game::Actor> {
+        match self.cached_actor(record) {
+            Some(actor) => Ok(actor),
+            None => kumite_game::Actor::load(&self.assets, record),
+        }
     }
 
     /// Ball's CPU opponent (0x800B4DC8): from ball.json's pool, the least drawn first (up to 4 more draws
@@ -5032,7 +5436,13 @@ impl App {
 
     /// Load a Force stage (0x8002A508): the player, the stage's two soldier kinds in the two enemy slots
     /// (out of play until spawned), the stage logic; the final stage brings its character in at once.
+    /// Load a Force stage — the VS→fight transition for Force, where the ~10 s ANR stall sits
+    /// too. Same watchdog phases as [`App::load`]. (Round 21.)
     fn load_force(&mut self, r: &Renderer, setup: FightSetup) -> Result<()> {
+        kumite_render::watchdog::scope("load-force", || self.load_force_inner(r, setup))
+    }
+
+    fn load_force_inner(&mut self, r: &Renderer, setup: FightSetup) -> Result<()> {
         let seats = self.ai_seats();
         let run = self.force.as_mut().context("no Force run")?;
         // (the run as this stage begins: a replay of the stage starts from it)
@@ -5047,7 +5457,7 @@ impl App {
         let soldier = |k: usize| kumite_game::Actor::load(&self.assets, soldier_of(k)?.1);
         let soldiers = [soldier(0)?, soldier(1)?];
         let (soldier_char, soldier_record) = soldier_of(0)?;
-        let mut game = Game::load(&self.assets, [player_model, soldier_record])?;
+        let mut game = kumite_render::watchdog::scope("load-fighters", || Game::load(&self.assets, [player_model, soldier_record]))?;
         game.round_frames = run.clock;
         // Force co-op's balance (the game's own numbers for one player)
         if run.partner.is_some() {
@@ -5087,13 +5497,13 @@ impl App {
         // off); walls between the camera and the fighters cut away
         let mut scene = match &route {
             Some(route) => {
-                let mut scene = self.stage_scene_with(r, setup.stage, false, false, &|p| route.local(p));
+                let mut scene = kumite_render::watchdog::scope("stage-load", || self.stage_scene_with(r, setup.stage, false, false, &|p| route.local(p)));
                 (scene.walls, scene.camera_walls, scene.cutaway) = (None, None, true);
                 // the walls on the camera's side of the route: gone, so they never stand before the fight
                 scene.near_cut = Some(route.half_width + 0.5);
                 scene
             }
-            None => self.stage_scene(r, setup.stage),
+            None => kumite_render::watchdog::scope("stage-load", || self.stage_scene(r, setup.stage)),
         };
         scene.force_models = Some(Default::default());
         // Force casts no model shadows (0x8003AFCC skips them): blobs instead (0x800793B8), in the stage's
@@ -5482,7 +5892,31 @@ impl App {
     }
 
     /// TAG BRAWL: load the four fighters and the stage (team 2's first member's home), start the match.
+    /// Load a Tag Brawl — the VS→fight transition for Tag Brawl, where the ~10 s ANR stall sits
+    /// too. Same watchdog phases as [`App::load`]. (Round 21.)
     fn start_tag(&mut self, setup: tagrun::TagSetup) {
+        // (round 24, Design 2: the brawl's four fighters, parsed on the worker from here on,
+        // so the loading screen does not pay the 6-7 s `Actor::load` cost. `start_tag_inner`
+        // waits on the loading screen while any is still pending, and falls back to a
+        // synchronous load for fighters that failed.)
+        let records: Vec<usize> = {
+            let roster = &self.roster;
+            setup
+                .match_slots()
+                .iter()
+                .map(|s| {
+                    let c = &roster.characters[s.character];
+                    c.costumes[s.costume.min(c.costumes.len() - 1)]
+                })
+                .collect()
+        };
+        // (round 25: `request_fighters` — see `start_fight` — drops any pending job whose
+        // record is not wanted, so an abandoned brawl does not clog the queue.)
+        self.request_fighters(&records);
+        kumite_render::watchdog::scope("load-tag", || self.start_tag_inner(setup))
+    }
+
+    fn start_tag_inner(&mut self, setup: tagrun::TagSetup) {
         let roster = &self.roster;
         let model = |s: &tagrun::SlotPick| {
             let c = &roster.characters[s.character];
@@ -5497,6 +5931,24 @@ impl App {
             kumite_fs::prefetch(&files);
             self.waiting = Some(Waiting::Tag(Box::new(setup)));
             return;
+        }
+        // (round 24, Design 2: the brawl's four fighters are still being parsed on the
+        // workers — wait on the loading screen instead of blocking the main thread for
+        // them. Round 25: the wait has a 20 s deadline — a dead or failed worker must not
+        // hang the brawl forever. On give-up the pending records are cancelled, so the
+        // gate re-arms, and the brawl loads synchronously. A record that is not pending
+        // is either cached, failed, or never requested.)
+        let records: Vec<usize> = setup.match_slots().iter().map(&model).collect();
+        let pending = records.iter().any(|r| self.fighter_preload.is_pending(r));
+        if self.preload_gate.should_wait(self.started.elapsed(), pending) {
+            self.waiting = Some(Waiting::Tag(Box::new(setup)));
+            return;
+        }
+        if pending {
+            log::warn!("fighter preload: gave up waiting, loading synchronously");
+            for r in &records {
+                self.fighter_preload.cancel(r);
+            }
         }
         let Some(r) = self.renderer.take() else { return };
         let level = tagrun::TagRun::cpu_level(setup.difficulty);
@@ -5516,7 +5968,13 @@ impl App {
         });
         let testing = self.round_time.filter(|_| self.room.is_none()).map(|t| t * 60);
         let round_frames = recorded.or(testing).or(option).unwrap_or(kumite_sim::ROUND_FRAMES);
-        match kumite_game::tag::TagGame::load(&self.assets, slots, setup.mode.teams(), self.ai.clone(), self.roster.modes.rounds_to_win) {
+        // (round 24, Design 2: the fighters the worker finished go in preloaded; the rest load
+        // synchronously, as before — `start_tag` already waited for the pending ones, so a
+        // synchronous load here is only a fighter that failed or was never requested)
+        let preloaded: [Option<kumite_game::Actor>; 4] = std::array::from_fn(|k| self.cached_actor(slots[k].record));
+        match kumite_render::watchdog::scope("load-fighters", || {
+            kumite_game::tag::TagGame::load_with(&self.assets, slots, setup.mode.teams(), self.ai.clone(), self.roster.modes.rounds_to_win, preloaded)
+        }) {
             Ok(game) => {
                 let mut game = game.with_round_frames(round_frames);
                 for (k, a) in seats.iter().enumerate() {
@@ -5531,8 +5989,8 @@ impl App {
                 if roster.ttt.is_some() {
                     game.set_arena(if self.ttt_arcade(stage).is_some() { ttt::ARCADE_STAND_IN } else { stage });
                 }
-                let mut scene = self.stage_scene(&r, stage);
-                scene.models = game.bodies.iter().map(|b| skinned_body(&r, b)).collect();
+                let mut scene = kumite_render::watchdog::scope("stage-load", || self.stage_scene(&r, stage));
+                scene.models = kumite_render::watchdog::scope("skinned-models", || game.bodies.iter().map(|b| skinned_body(&r, b)).collect::<Vec<_>>());
                 self.scene = Some(scene);
                 self.vfx = Some(kumite_game::vfx::Vfx::new(&self.assets));
                 if let (Some(audio), Some(sound)) = (self.audio.as_mut(), self.sound.as_ref()) {
@@ -5553,6 +6011,11 @@ impl App {
                 self.fight = None;
                 self.screen = None;
                 self.begin_replay();
+                // (round 25: the cache is capped at 10 after a brawl loads, keeping the
+                // brawl's four — the same bound as `load_fight`, whose `fight_records`
+                // list does not cover a TagSetup.)
+                let keep: [usize; 4] = std::array::from_fn(|k| slots[k].record);
+                evict_over_cap(&mut self.actor_cache.borrow_mut(), &keep, 10);
             }
             Err(e) => self.load_failed("the tag brawl", &e),
         }
@@ -5734,8 +6197,36 @@ impl App {
             self.waiting = Some(Waiting::Fight(Box::new(setup), ladder));
             return;
         }
+        // (round 24, Design 2: the fight's fighters are still being parsed on the workers —
+        // wait on the loading screen instead of blocking the main thread for them. Round 25:
+        // the wait has a 20 s deadline — a dead or failed worker must not hang the fight
+        // forever. On give-up the pending records are cancelled, so the gate re-arms, and
+        // the fight loads synchronously. A record that is not pending is either cached,
+        // failed (logged by the drain, and the fight falls back to a synchronous load for
+        // it), or never requested. Force's fighters are not preloaded, so Force never
+        // waits here.)
+        let records = self.fight_records(&setup);
+        let pending = records.iter().any(|r| self.fighter_preload.is_pending(r));
+        if setup.mode != Mode::Force && self.preload_gate.should_wait(self.started.elapsed(), pending) {
+            self.waiting = Some(Waiting::Fight(Box::new(setup), ladder));
+            return;
+        }
+        if pending {
+            log::warn!("fighter preload: gave up waiting, loading synchronously");
+            for r in &records {
+                self.fighter_preload.cancel(r);
+            }
+        }
+        let is_force = setup.mode == Mode::Force;
         let Some(r) = self.renderer.take() else { return };
-        let result = if setup.mode == Mode::Force { self.load_force(&r, setup) } else { self.load(&r, Some(setup), ladder) };
+        let result = if is_force { self.load_force(&r, setup) } else { self.load(&r, Some(setup), ladder) };
+        if result.is_ok() && !is_force {
+            // (round 25: the cache is capped at 10 after a fight loads — a long session's
+            // cached fighters would otherwise grow without bound. Force is skipped: it uses
+            // the cache as a working set. The cap is picked without data; the next device
+            // log's memory numbers will size it.)
+            evict_over_cap(&mut self.actor_cache.borrow_mut(), &records, 10);
+        }
         if let Err(e) = result {
             self.load_failed("the fight", &e);
         }
@@ -5841,6 +6332,10 @@ impl App {
                         return false;
                     }
                     self.screen = Some(Screen::title());
+                    // (round 25, Claude reply #8 §1a: leaving a fight for the menu abandons
+                    // its preload jobs — cancel them all, so the next fight does not wait
+                    // behind a queue of stale fighters. A no-op when nothing is pending.)
+                    self.fighter_preload.retain(|_| false);
                 }
                 // EXIT: the confirm sound plays out (sys/08, 0.77 s), then the game closes
                 Outcome::Exit => self.quit_in = Some(48),
@@ -6222,6 +6717,10 @@ impl App {
         // ... its final stage (0x800B6C10 set): no backdrop, a black fill over the far floor ([`force_final_floor_z`])
         let force_final = force_last.flatten().is_some_and(|st| st.index == st.data.final_index());
         let Some(r) = self.renderer.as_mut() else { return };
+        // (the profiler's "draw" phase: the app-side draw work before the
+        // renderer's "prep" — the fighters' poses, the floor shades, the
+        // camera — no-op unless profiling)
+        r.mark_phase("draw");
         // (paused: the step itself)
         let k = if held { 1.0 } else { self.lag.as_secs_f32() / STEP.as_secs_f32() };
         r.set_motion(self.logic_steps, k);
@@ -6302,10 +6801,11 @@ impl App {
             let placed = std::iter::once((b.scene.ball(), &b.ball)).chain(b.pins.iter().enumerate().map(|(k, m)| (pins.get(k).copied().flatten(), m)));
             for (at, meshes) in placed {
                 let (base, rot) = at.unwrap_or((glam::Vec3::new(0.0, -10.0, 0.0), glam::Mat3::ZERO));
-                for (i, v) in meshes {
-                    let moved: Vec<StaticVertex> = v.iter().map(|v| StaticVertex { pos: (base + rot * glam::Vec3::from(v.pos)).to_array(), ..*v }).collect();
+                // (one matrix, not a fresh vertex list per frame: the shader turns the mesh by it)
+                let matrix = glam::Mat4::from_translation(base) * glam::Mat4::from_mat3(rot);
+                for (i, _) in meshes {
                     if let Some(m) = s.sky.get_mut(*i) {
-                        r.move_mesh(m, &moved);
+                        r.spin_mesh(m, matrix);
                     }
                 }
             }
@@ -6316,20 +6816,38 @@ impl App {
             for (k, meshes) in &run.props {
                 let gone = glam::Mat4::from_cols(glam::Vec4::ZERO, glam::Vec4::ZERO, glam::Vec4::ZERO, glam::Vec4::new(0.0, -10.0, 0.0, 1.0));
                 let m = glam::Mat4::from_translation(glam::Vec3::new(0.0, s.sky_base_y, 0.0)) * held.iter().find(|h| h.0 == *k).map_or(gone, |h| h.1);
-                for (i, v) in meshes {
-                    let moved: Vec<StaticVertex> = v.iter().map(|v| StaticVertex { pos: m.transform_point3(glam::Vec3::from(v.pos)).to_array(), ..*v }).collect();
+                // (one matrix, not a fresh vertex list per frame: the shader turns the mesh by it)
+                for (i, _) in meshes {
                     if let Some(mesh) = s.sky.get_mut(*i) {
-                        r.move_mesh(mesh, &moved);
+                        r.spin_mesh(mesh, m);
                     }
                 }
             }
         }
         // Tekken Tag's select: a GPU model for each 3D character, made when it comes
-        for p in &self.posers.shown {
-            self.poser_models.entry(p.record).or_insert_with(|| skinned_character(r, &p.character, p.record, false));
+        // (the profiler's "select-gpu" phase: the first draw's vertex/index buffer
+        // + texture upload for a new character — no-op unless profiling)
+        if !self.posers.shown.is_empty() {
+            r.mark_phase("select-gpu");
+            // (round 21: the watchdog names this phase too — the first draw's GPU upload for a
+            // new character is a select-stutter suspect, and the scope logs it when it costs 100 ms+)
+            kumite_render::watchdog::scope("select-gpu", || {
+                for p in &self.posers.shown {
+                    self.poser_models.entry(p.record).or_insert_with(|| skinned_character(r, &p.character, p.record, false));
+                }
+            });
+            r.mark_phase("draw");
         }
         // (the depth nearer than which the arena's people are hidden, in a fight)
         let mut people_cut = None;
+        // (the lens flare's blockers, from the poses this draw already computed: its root and head, before the
+        // sway — the flare reads the same two points from a fresh pose, so the stashed ones are identical;
+        // the fallback below still computes them when no pose was stashed for a fighter)
+        let points = |(pose, place): (&[glam::Mat4], glam::Mat4), ch: &kumite_assets::Character| -> Vec<glam::Vec3> {
+            let head = ch.nodes.iter().position(|n| n.name == "head").unwrap_or(0);
+            [0, head].iter().filter_map(|&k| pose.get(k)).map(|m| place.transform_point3(m.w_axis.truncate())).collect()
+        };
+        let mut flare_points: Vec<Vec<glam::Vec3>> = Vec::new();
         let (cam, lines) = match (self.fight.as_ref(), self.scene.as_ref()) {
             // Tekken Tag's select: its characters on its camera
             (None, None) if !self.posers.shown.is_empty() => {
@@ -6358,6 +6876,9 @@ impl App {
                 };
                 for (i, model) in gpu_models.iter().enumerate() {
                     let (mut pose, mut place) = game.pose(i);
+                    if cutscene.is_none() {
+                        flare_points.push(points((&pose, place), &game.bodies[i].character));
+                    }
                     fight.sway(i, &mut pose, place);
                     if !game.visible[i] || ranking.is_some() {
                         // not drawn (the win pose shows the winner only, the loser shot the loser)
@@ -6462,6 +6983,7 @@ impl App {
                 let game = &t.game;
                 for (i, model) in scene.models.iter().enumerate().take(4) {
                     let (mut pose, mut place) = game.pose(i);
+                    flare_points.push(points((&pose, place), &game.bodies[i].character));
                     t.sway(i, &mut pose, place);
                     if !game.visible[i] {
                         place = glam::Mat4::from_scale(glam::Vec3::ZERO);
@@ -6650,6 +7172,21 @@ impl App {
             },
             _ => (vec![], vec![], vec![]),
         };
+        // (round 14: the batching pixel A/B — read the flags before `batched` borrows
+        // the scene, so the done flag can be set after the frame below)
+        let (ab_armed, ab_done) = self.scene.as_ref().map(|s| (s.batch_ab, s.batch_ab_done)).unwrap_or((false, false));
+        let batched = self.scene.as_ref().and_then(|s| s.batched.as_ref());
+        // (round 25: the strips list is built once at stage load and cached on the scene —
+        // it depends only on the meshes' blend/late flags, fixed at stage load — so the
+        // frame no longer rebuilds it from 5616 meshes. The frame passes a subset when
+        // the cutscene hides the stage (empty) or Force's final hides the sky (the statics
+        // part is a prefix of the cached list, chains 1-2 before the sky's chains 3-5).)
+        let strips: &[(usize, bool, usize)] = match self.scene.as_ref() {
+            Some(_) if statics.is_empty() => &[],
+            Some(s) if sky.is_empty() => &s.strips[..s.strips_statics],
+            Some(s) => &s.strips,
+            None => &[],
+        };
         // the arena's background characters wherever it is drawn
         let mut models = models;
         if let (Some(s), false) = (self.scene.as_ref(), statics.is_empty()) {
@@ -6659,18 +7196,32 @@ impl App {
         // (player +0x590 and +0x11A0: the world places of its skeleton's nodes 0 and 5, the root and the head, measured
         // in PCSX2; node k's block is +0xDB0 + 0xC0 k, its place at +0x30)
         let flare = self.scene.as_ref().filter(|_| !statics.is_empty()).and_then(|s| s.flare.as_ref()).map_or_else(Vec::new, |f| {
-            let points = |(pose, place): (Vec<glam::Mat4>, glam::Mat4), ch: &kumite_assets::Character| -> Vec<glam::Vec3> {
-                let head = ch.nodes.iter().position(|n| n.name == "head").unwrap_or(0);
-                [0, head].iter().filter_map(|&k| pose.get(k)).map(|m| place.transform_point3(m.w_axis.truncate())).collect()
-            };
             let blockers: Vec<glam::Vec3> = match (self.fight.as_ref(), self.tag.as_ref()) {
                 (Some(fight), _) => {
                     let g = &fight.bout.game;
-                    (0..g.bodies.len().min(2)).filter(|&i| g.visible[i]).flat_map(|i| points(g.pose(i), &g.bodies[i].character)).collect()
+                    (0..g.bodies.len().min(2))
+                        .filter(|&i| g.visible[i])
+                        .flat_map(|i| match flare_points.get(i) {
+                            Some(p) => p.clone(),
+                            None => {
+                                let (pose, place) = g.pose(i);
+                                points((&pose, place), &g.bodies[i].character)
+                            }
+                        })
+                        .collect()
                 }
                 (None, Some(t)) => {
                     let g = &t.game;
-                    (0..g.bodies.len().min(4)).filter(|&i| g.visible[i]).flat_map(|i| points(g.pose(i), &g.bodies[i].character)).collect()
+                    (0..g.bodies.len().min(4))
+                        .filter(|&i| g.visible[i])
+                        .flat_map(|i| match flare_points.get(i) {
+                            Some(p) => p.clone(),
+                            None => {
+                                let (pose, place) = g.pose(i);
+                                points((&pose, place), &g.bodies[i].character)
+                            }
+                        })
+                        .collect()
                 }
                 _ => vec![],
             };
@@ -6797,6 +7348,11 @@ impl App {
         }
         #[cfg(target_os = "android")]
         let mut touch = self.gamepads.as_ref().map(|g| g.touch.clone()).filter(|t| t.shown || t.edit.is_some());
+        // (round 22, Job 0: a tap on the LOG button toggles the diagnostic log's menu)
+        #[cfg(target_os = "android")]
+        if self.gamepads.as_mut().map(|g| g.touch.take_log_tap()).unwrap_or(false) {
+            self.log_menu_open = !self.log_menu_open;
+        }
         // (Tekken Tag Tournament's title and main menu too: the way back to the MAIN GAME row)
         let at_title = match &self.screen {
             Some(Screen::Title { .. } | Screen::Menu(_)) => true,
@@ -6810,12 +7366,31 @@ impl App {
         let in_pause = self.fight.as_ref().is_some_and(|f| f.pause.is_some()) || self.tag.as_ref().is_some_and(|t| t.pause.is_some());
         #[cfg(target_os = "android")]
         let (mut top, mut panel, mut chosen_size) = (None, None, None);
+        // (round 14: the batching pixel A/B — when the stage asked for it and it has not
+        // run yet, render this frame twice (per-mesh, then batched) and log the pixel
+        // diff, before the normal frame below. Round 18: one attempt per stage, whatever
+        // the outcome — a failed capture used to leave it armed and re-render twice every
+        // frame — and the result is shown on screen, so the user can report it. The
+        // profiler's frame holds three renders instead of one, acceptable for a debug
+        // run; batching on is now what arms it, the file is only an extra trigger.)
+        let mut ab_ran = false;
+        let mut ab_msg: Option<String> = None;
+        if ab_armed && !ab_done {
+            // (one attempt: marked done below even when there is nothing to compare)
+            ab_ran = true;
+            if let Some(bs) = batched {
+                ab_msg = Some(kumite_render::watchdog::scope("batch-ab", || batch_ab_once(r, &cam, &sky, &statics, strips, bs, &models, particles.as_ref(), &lines)));
+            }
+        }
         let result = match self.egui.as_mut() {
             Some(egui) => {
                 if self.art.is_none() {
                     self.art = Some(Art::load(&egui.ctx, &self.assets.root));
                 }
                 let (debug, hud, roster, catalog, frames) = (&mut self.debug, &self.hud, &self.roster, &self.catalog, self.frames);
+                // (round 22, Job 0: the diagnostic log's menu, toggled by the LOG button)
+                #[cfg(target_os = "android")]
+                let (log_menu_open, log_export_msg) = (&mut self.log_menu_open, &mut self.log_export_msg);
                 let net_status = self.net.as_ref().filter(|_| self.fight.is_some() || self.tag.is_some()).map(|n| n.status.clone());
                 // online on the VS select: who is who
                 // a fight's files still arriving (a browser): NOW LOADING and how much
@@ -7152,6 +7727,10 @@ impl App {
                         if touch.as_ref().is_none_or(|t| t.edit.is_none()) && (at_title || in_pause) {
                             top = android::top_buttons(ctx, at_title);
                         }
+                        // (round 22, Job 0: the diagnostic log's menu, from the LOG button)
+                        if *log_menu_open {
+                            log_menu(ctx, log_menu_open, log_export_msg, &mut *r);
+                        }
                     }
                 });
                 #[cfg(target_os = "android")]
@@ -7164,10 +7743,18 @@ impl App {
                     self.game_data |= game_data;
                 }
                 self.debug.ui_ms = t.elapsed().as_secs_f32() * 1000.0;
-                r.render_with(&cam, &sky, &statics, &models, particles.as_ref(), &lines, Some(&mut frame))
+                r.render_with(&cam, &sky, &statics, strips, batched, &models, particles.as_ref(), &lines, Some(&mut frame))
             }
-            None => r.render_with(&cam, &sky, &statics, &models, particles.as_ref(), &lines, None),
+            None => r.render_with(&cam, &sky, &statics, strips, batched, &models, particles.as_ref(), &lines, None),
         };
+        if ab_ran {
+            if let Some(s) = self.scene.as_mut() {
+                s.batch_ab_done = true;
+            }
+            if let Some(m) = ab_msg {
+                self.debug.say(m);
+            }
+        }
         match result {
             Ok(stats) => {
                 let skipped = self.debug.stats.skipped + stats.skipped;
@@ -7471,6 +8058,74 @@ fn project_point(cam: &Camera, size: [u32; 2], window: egui::Rect, view: &art::S
 /// TARGET's markers (OpenKumite's own, more than two on the stage): a small triangle pointing down over each human
 /// player's foe in the player's colour, filled when locked on, an outline when the game picked it; several over one
 /// foe side by side.
+/// The batching pixel A/B (round 14): render one frame twice — per-mesh, then
+/// batched — read both back and log the pixel diff. The two renders use the
+/// same camera, scene and models (computed once by the caller), so draw order
+/// is the only difference between them; zero differing pixels on a stage proves
+/// default-on batching is safe for that frame. Returns the message to show on
+/// screen (the caller marks the run done after one attempt, whatever the
+/// outcome — a failed capture must not re-render twice every frame).
+/// (Round 18: the renders go to the offscreen target (`frame: None`), so the
+/// capture reads them back with [`Renderer::capture`] — the round-14 code used
+/// `request_capture`/`take_capture`, which only work on a presented window
+/// frame and so could never capture here; every A/B silently reported "no
+/// capture". The offscreen renders present nothing, so there is no flicker.)
+fn batch_ab_once(
+    r: &mut kumite_render::Renderer,
+    cam: &kumite_render::Camera,
+    sky: &[&kumite_render::StaticMesh],
+    statics: &[&kumite_render::StaticMesh],
+    strips: &[(usize, bool, usize)],
+    batched: &kumite_render::batched_statics::BatchedStatics,
+    models: &[&kumite_render::SkinnedModel],
+    particles: Option<&kumite_render::Particles>,
+    lines: &[kumite_render::LineVertex],
+) -> String {
+    // (round 20: three captures — per-mesh twice, then batched. The control (the two per-mesh
+    // renders) says whether the harness is deterministic; without it a 0 diff could be luck and
+    // a non-zero diff a false alarm. One more offscreen render at stage load; the A/B renders
+    // offscreen, so nothing flickers on screen.)
+    // (round 21: the draw-call counts of the A and B renders — the 0-diff line is trivial when
+    // the batched render quietly used the per-mesh path, so the verdict now says whether
+    // batching actually drew fewer calls.)
+    let calls_per_mesh = r.render_with(cam, sky, statics, strips, None, models, particles, lines, None).map(|s| s.draw_calls).unwrap_or(0);
+    let a1 = r.capture();
+    let _ = r.render_with(cam, sky, statics, strips, None, models, particles, lines, None);
+    let a2 = r.capture();
+    let calls_batched = r.render_with(cam, sky, statics, strips, Some(batched), models, particles, lines, None).map(|s| s.draw_calls).unwrap_or(0);
+    let b = r.capture();
+    match (a1, a2, b) {
+        (Ok(a1), Ok(a2), Ok(b)) if a1.width == b.width && a1.height == b.height && a2.width == b.width && a2.height == b.height => {
+            match kumite_render::diag::ab_report_with_calls(&a1.rgba, &a2.rgba, &b.rgba, a1.width, 0, calls_per_mesh, calls_batched) {
+                Ok(report) => {
+                    let m = report.summary();
+                    if report.verdict == kumite_render::diag::AbVerdict::Identical {
+                        log::info!("{m}");
+                    } else {
+                        log::warn!("{m}");
+                    }
+                    m
+                }
+                Err(e) => {
+                    let m = format!("batch A/B: diff failed: {e}");
+                    log::warn!("{m}");
+                    m
+                }
+            }
+        }
+        (Ok(a1), Ok(a2), Ok(b)) => {
+            let m = format!("batch A/B: size mismatch {}x{} vs {}x{} vs {}x{}", a1.width, a1.height, a2.width, a2.height, b.width, b.height);
+            log::warn!("{m}");
+            m
+        }
+        (Err(e), _, _) | (_, Err(e), _) | (_, _, Err(e)) => {
+            let m = format!("batch A/B: capture failed: {e:#}");
+            log::warn!("{m}");
+            m
+        }
+    }
+}
+
 fn draw_target_marks(ctx: &egui::Context, cam: &Camera, size: [u32; 2], marks: &[(usize, glam::Vec3, bool)]) {
     let view = art::Screen::fit(ctx.content_rect());
     let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Background, egui::Id::unique("target_marks"))).with_clip_rect(view.rect);
@@ -8367,6 +9022,25 @@ impl App {
                 }
             };
             renderer.set_settings(self.graphics.render());
+            // (a device bisect run: the passes to skip and the per-phase timings, from KUMITE_SKIP or a
+            // kumite_skip.txt in the save dir — Android cannot set environment variables. Nothing is
+            // skipped and nothing is profiled by default; KUMITE_PROFILE alone profiles with no skips.)
+            let toggles = {
+                let from_env = kumite_render::diag::PassToggles::from_env();
+                if from_env != kumite_render::diag::PassToggles::default() {
+                    from_env
+                } else {
+                    kumite_render::diag::PassToggles::from_file(&save::save_dir().join("kumite_skip.txt"))
+                }
+            };
+            renderer.set_toggles(toggles);
+            // (the diagnostic log turns the profiler on too: the
+            // CallBreakdown, the core histogram and the select-load/select-gpu
+            // lines only print when profiling, and Android cannot set
+            // KUMITE_PROFILE — logging on means profiling on; round 22, Job 0)
+            if toggles != kumite_render::diag::PassToggles::default() || std::env::var("KUMITE_PROFILE").is_ok() || crate::filelog::is_enabled() {
+                renderer.set_profiler(60);
+            }
             self.start(event_loop, window, renderer);
         }
         // a browser cannot wait for the GPU: the renderer arrives later (`about_to_wait`)
@@ -9444,12 +10118,71 @@ fn netplay_ready(net: &mut netplay::NetPlay, room: &mut room::Room) {
     net.peers_loading = !room.all_ready();
 }
 
+/// The diagnostic log's menu (round 22, Job 0; Android only): the LOG
+/// button's panel. Logging on/off, the log file's path, and "Save to
+/// Downloads" (MediaStore). Turning logging on also turns the profiler on,
+/// so the CallBreakdown, the core histogram and the select-load/select-gpu
+/// lines land in the file — Android cannot set KUMITE_PROFILE, so logging on
+/// means profiling on. The on/off choice is persisted in the flag file
+/// (`kumite_log.txt` in the save dir: `off` means off; absent means on).
+#[cfg(target_os = "android")]
+fn log_menu(ctx: &egui::Context, open: &mut bool, export_msg: &mut Option<String>, renderer: &mut Renderer) {
+    egui::Area::new(egui::Id::unique("diagnostic_log_menu")).anchor(egui::Align2::LEFT_TOP, [8.0, 76.0]).order(egui::Order::Foreground).show(ctx, |ui| {
+        egui::Frame::popup(ui.style()).show(ui, |ui| {
+            ui.set_max_width(420.0);
+            ui.vertical_centered(|ui| {
+                ui.strong("Diagnostic log");
+            });
+            let on = crate::filelog::is_enabled();
+            ui.label(if on { "Logging: ON" } else { "Logging: OFF" });
+            ui.label(format!("Log file: {}", crate::filelog::log_path().display()));
+            if ui.button(if on { "Turn logging off" } else { "Turn logging on" }).clicked() {
+                if on {
+                    crate::filelog::disable();
+                    let _ = std::fs::write(crate::filelog::flag_path(), "off\n");
+                } else {
+                    let _ = std::fs::remove_file(crate::filelog::flag_path());
+                    if let Err(e) = crate::filelog::enable() {
+                        *export_msg = Some(format!("could not open the log file: {e}"));
+                    } else {
+                        renderer.set_profiler(60);
+                        *export_msg = None;
+                    }
+                }
+            }
+            if ui.button("Save to Downloads").clicked() {
+                crate::filelog::flush();
+                *export_msg = Some(match std::fs::read(crate::filelog::log_path()) {
+                    Ok(bytes) => match crate::android::save_to_downloads(crate::filelog::LOG_FILE, &bytes) {
+                        Some(path) => format!("saved to {path}"),
+                        None => {
+                            // (round 23: the save's failure used to leave nothing in the log file —
+                            // the JNI error above names the cause, but nothing tied it to this tap.
+                            // Log the tap, so the next failure is diagnosable from the file.)
+                            log::error!("log export: save to Downloads failed (see the JNI error above, if any); the log is at {}", crate::filelog::log_path().display());
+                            format!("could not save to Downloads — the log is at {}", crate::filelog::log_path().display())
+                        }
+                    },
+                    Err(e) => format!("no log file yet ({e}) — turn logging on first"),
+                });
+            }
+            if let Some(msg) = export_msg.as_deref() {
+                ui.label(msg);
+            }
+            ui.label("Turn logging on before a fight to capture the stage lines.");
+            if ui.button("Close").clicked() {
+                *open = false;
+            }
+        });
+    });
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 pub fn main() -> Result<()> {
-    env_logger::Builder::from_env(
-        env_logger::Env::default().default_filter_or("info,wgpu=warn,naga=warn,webrtc=error,webrtc_ice=error,webrtc_mdns=error,webrtc_sctp=error,webrtc_dtls=error,matchbox_socket=warn"),
-    )
-    .init();
+    // (the diagnostic log file: the tee logger, then the file in the save
+    // dir; Android takes the same path through android_main; round 22, Job 0)
+    filelog::init();
+    filelog::start(&save::save_dir());
     let args: Vec<String> = std::env::args().collect();
     // (--help needs no assets)
     let help = args.iter().skip(1).any(|a| a == "--help" || a == "-h");
@@ -9864,6 +10597,10 @@ fn new_app(root: std::path::PathBuf, args: Vec<String>) -> Result<Option<App>> {
         online_mode: None,
         setup_clock: None,
         actor_cache: Default::default(),
+        fighter_preload: Preloader::with_workers(default_workers()),
+        preload_gate: WaitGate::new(Duration::from_secs(20)),
+        started: Instant::now(),
+        failed: HashSet::new(),
         signal: online::DEFAULT_SIGNAL.to_string(),
         online_back: None,
         hash_every: None,
@@ -9880,6 +10617,8 @@ fn new_app(root: std::path::PathBuf, args: Vec<String>) -> Result<Option<App>> {
         audio: None,
         suspended: false,
         game_data: false,
+        log_menu_open: false,
+        log_export_msg: None,
         data_message: None,
         assets,
         models,
@@ -10328,6 +11067,29 @@ mod tests {
 
     /// The HUD a seek starts from is the copy's, not a new round's: the bars full, the K.O. text and the run's time
     /// kept.
+    /// A Spin mesh's turn as one matrix is the turn the CPU used to bake into its vertices: the rotation
+    /// about its pivot, by the frame's angle (modulo its period), for a vertical and a diagonal axis — so
+    /// the shader-side turn draws the same vertices, within float precision.
+    #[test]
+    fn a_spin_turns_about_its_pivot() {
+        let close = |a: glam::Vec3, b: glam::Vec3| (a - b).length() < 1e-4;
+        for (pivot, axis, rate, period) in [
+            (glam::Vec3::new(1.0, 2.0, 3.0), glam::Vec3::Y, 0.1, None),
+            (glam::Vec3::new(-2.0, 0.5, 1.0), glam::Vec3::new(1.0, 1.0, 0.0).normalize(), 0.03, Some(120)),
+            (glam::Vec3::ZERO, glam::Vec3::X, 0.5, Some(7)),
+        ] {
+            for frame in [0, 1, 7, 60, 121] {
+                let m = super::spin_matrix(pivot, axis, rate, frame, period);
+                let f = period.map_or(frame, |p| frame % u64::from(p));
+                let turn = glam::Quat::from_axis_angle(axis, (f64::from(rate) * f as f64).rem_euclid(std::f64::consts::TAU) as f32);
+                for v in [pivot, pivot + glam::Vec3::new(1.0, 0.0, 0.0), pivot + glam::Vec3::new(0.3, -0.7, 1.1), glam::Vec3::new(-4.0, 2.0, 0.0)] {
+                    let (a, b) = (m.transform_point3(v), pivot + turn * (v - pivot));
+                    assert!(close(a, b), "frame {frame} v {v:?}: matrix {a:?} != quat {b:?}");
+                }
+            }
+        }
+    }
+
     #[test]
     fn a_seek_copy_keeps_the_bars_shown() {
         let Some((mut bout, mut hud)) = cpu_match() else { return };
@@ -10346,5 +11108,42 @@ mod tests {
         }
         assert_eq!(format!("{:?}", fresh.state), format!("{:?}", hud.state));
         assert_ne!(format!("{:?}", reset.state), format!("{:?}", hud.state), "a reset HUD shows other bars");
+    }
+
+    /// Round 23: a floor-cell mesh batches (and its batch is never culled). Every stage mesh
+    /// on device has `cell.w > 0.5`, so the old filter (which excluded floor-cell meshes)
+    /// gave the batcher 0 meshes on every stage — this test fails if that exclusion comes
+    /// back. Blend 1/2/3/5 never batch; blend 0/4 do, floor-cell or not.
+    #[test]
+    fn floor_cell_meshes_batch() {
+        let v = |w: f32| vec![kumite_render::StaticVertex { pos: [0.0; 3], uv: [0.0; 2], color: [1.0; 4], cell: [0.0, 0.0, 0.0, w], normal: [0.0, 0.0, 1.0, 0.0] }];
+        // a floor-cell mesh (cell.w = 1) batches, and is marked as one
+        assert_eq!(super::App::batch_cells(0, &v(1.0)), Some(true), "blend 0 + floor-cell batches");
+        assert_eq!(super::App::batch_cells(4, &v(1.0)), Some(true), "blend 4 + floor-cell batches");
+        // a plain mesh batches too, and is not marked as floor-cell
+        assert_eq!(super::App::batch_cells(0, &v(0.0)), Some(false), "blend 0 + plain batches");
+        assert_eq!(super::App::batch_cells(4, &v(0.0)), Some(false), "blend 4 + plain batches");
+        // the blended kinds never batch, floor-cell or not
+        for blend in [1, 2, 3, 5] {
+            assert_eq!(super::App::batch_cells(blend, &v(1.0)), None, "blend {blend} never batches");
+            assert_eq!(super::App::batch_cells(blend, &v(0.0)), None, "blend {blend} never batches");
+        }
+        // no vertices: not a floor-cell mesh (no vertex has cell.w > 0.5)
+        assert_eq!(super::App::batch_cells(0, &[]), Some(false), "no vertices: not floor-cell");
+    }
+
+    /// Round 24, from Claude's reply #7: when every batch input is a floor-cell mesh, the
+    /// grid is one tile (a huge cell size), so each material key becomes one batch per
+    /// 65,535 vertices instead of one per tile. Otherwise the size comes from the stage's
+    /// extent and the tile target, as before.
+    #[test]
+    fn all_floor_cell_inputs_use_one_tile() {
+        use glam::Vec3;
+        let b = |x: f32| [Vec3::new(x, 0.0, 0.0), Vec3::new(x, 0.0, 0.0)];
+        let bounds = [b(-17.0), b(17.0)];
+        assert_eq!(super::App::batch_cell_size(true, &bounds, 128.0), 1.0e9, "all cells: one tile");
+        let sized = super::App::batch_cell_size(false, &bounds, 128.0);
+        assert!((sized - kumite_render::static_batch::auto_cell_size(&bounds, 128.0)).abs() < f32::EPSILON, "not all cells: the extent-sized grid");
+        assert!(sized < 1.0e9, "the extent-sized grid is far smaller than one tile");
     }
 }

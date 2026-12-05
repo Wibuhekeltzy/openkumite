@@ -2793,6 +2793,7 @@ dependencies = [
  "png",
  "serde",
  "serde_json",
+ "web-time",
 ]
 
 [[package]]
@@ -2829,6 +2830,7 @@ dependencies = [
  "glam",
  "kumite_assets",
  "log",
+ "naga",
  "png",
  "pollster",
  "serde_json",

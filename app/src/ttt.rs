@@ -3222,15 +3222,123 @@ type Body = (usize, Arc<kumite_assets::Character>, [usize; 2], f32, Option<f32>,
 pub struct Posers {
     pub shown: Vec<Poser>,
     loaded: Vec<Body>,
+    /// The movesets index, read once per select visit: `load` used to re-read +
+    /// re-parse `gamedata/movesets/index.json` for every character (its motion
+    /// scale and hands file). `None` = not read yet; `Some(None)` = read and
+    /// missing/unparsable (an older pack's: the defaults apply).
+    moveset_index: Option<Option<Arc<kumite_sim::data::MovesetIndex>>>,
+    /// The background loader for characters the cursor is about to reach (round 23): one
+    /// worker thread parses them while the user is still on the select, so moving to one
+    /// does not stall the frame for 1.0-1.8 s (the select-load phase, all Phase 1 CPU parse
+    /// — select-gpu is ~0 ms, so only Phase 1 is preloaded). Keyed by model record; a
+    /// finished body is moved into `loaded` by `step`.
+    preload: crate::preload::Preloader<usize, anyhow::Result<Body>>,
+}
+
+/// The per-character values `load_body` reads from the select JSON, owned so a background
+/// job can load the body without borrowing `Data` (round 23: the select Preloader).
+#[derive(Clone, Debug)]
+struct SelectLoad {
+    /// `select.models.motions[id]` (the motion names; the copier's stand-in resolved).
+    names: Value,
+    /// `motions[id]` was null and `id` is the copier (Mokujin stands as another fighter).
+    copier: bool,
+    /// `select.models.heights[id]`.
+    height: Option<f32>,
+    /// `select.models.scales[id]` / 4096.
+    scale: f32,
+    /// `select.models.ops[id]` (the two clips' timed ops).
+    ops: [Vec<[u32; 3]>; 2],
+    /// The moveset entry for `record` (its motion scale and hands file), if the index has it.
+    entry: Option<kumite_sim::data::ModelEntry>,
+}
+
+/// The per-character select values, extracted from the select JSON (`d.raw["select"]`) and
+/// the moveset index. The caller resolves the moveset once (it is cached in `Posers`), so
+/// a background job gets everything it needs as owned values.
+fn select_load(select: &Value, moveset: Option<&kumite_sim::data::MovesetIndex>, record: usize, id: usize) -> SelectLoad {
+    let motions = &select["models"]["motions"];
+    let copier = motions[id].is_null() && id as i64 == kumite_game::COPIER;
+    let names = if copier { motions[kumite_game::COPY_DEFAULT as usize].clone() } else { motions[id].clone() };
+    let height = select["models"]["heights"][id].as_f64().map(|h| h as f32);
+    let scale = select["models"]["scales"][id].as_f64().map_or(1.0, |s| s as f32 / 4096.0);
+    let ops = &select["models"]["ops"][id];
+    let ops: [Vec<[u32; 3]>; 2] = std::array::from_fn(|k| serde_json::from_value(ops[k].clone()).unwrap_or_default());
+    let entry = moveset.and_then(|i| i.models.iter().find(|m| m.model_record == record).cloned());
+    SelectLoad { names, copier, height, scale, ops, entry }
+}
+
+/// Load one select body: the character GLB, its two select motion GLBs, the lift sweep, the
+/// room and the hands. Pure (no `Posers` state): the caller resolves the select values and
+/// the moveset entry, so a background Preloader job can call it with owned inputs. (Round 23:
+/// this is `Posers::load`'s body, moved out verbatim — the synchronous path calls it too.)
+fn load_body(assets: &kumite_assets::Assets, inputs: SelectLoad, record: usize, id: usize) -> anyhow::Result<Body> {
+    let SelectLoad { names, copier, height, scale, ops, entry } = inputs;
+    // (Mokujin has none: the PS2 never stands him on the select, FRONTEND.md 3; here he stands as the fighter he
+    // is until his fight's first draw, 0x8002A40C)
+    let mut ch = assets.character(record)?;
+    ch.select_look();
+    let mut clip = |k: usize| -> anyhow::Result<usize> {
+        let name = names[k].as_str().ok_or_else(|| anyhow::anyhow!("no select motions for character {id}"))?;
+        if ch.clip(name).is_none() {
+            // (a plain clip name only: one with a folder in it would read outside `motions/`)
+            anyhow::ensure!(std::path::Path::new(name).file_name() == Some(name.as_ref()), "a motion that is not a plain name: {name:?}");
+            ch.add_motions(&kumite_fs::read(&assets.root.join("motions").join(format!("{name}.glb")))?)?;
+        }
+        ch.clip(name).ok_or_else(|| anyhow::anyhow!("motions/{name}.glb holds no clip {name}"))
+    };
+    let clips = [clip(0)?, clip(1)?];
+    // (a third value, the Tekken 3 crossover's: the height its standing clip's top is lifted to, so a body shorter
+    // than Tekken Tag's (Gon) is in the picture; Tekken Tag's own stand on the floor)
+    let lift = names[2].as_f64().map_or(0.0, |h| {
+        let frames = ch.clips.get(clips[0]).map_or(0, |c| c.frames);
+        let top = (0..frames).flat_map(|f| ch.pose(clips[0], f, false)).map(|m| m.w_axis.y * 1000.0).fold(0.0, f32::max);
+        (h as f32 - top).max(0.0)
+    });
+    // (the body's height on the select by character, 0x437DE8)
+    // (its model's motion scale, player +0x500, and the select's scale by character, 0x437DA0; an older pack's: 1)
+    let motion = entry.as_ref().and_then(|e| e.motion_scale).unwrap_or(4096);
+    let size = [motion as f32 / 4096.0, scale];
+    let room = Arc::new(room(&ch, clips, size));
+    // (the hands' poses and the clips' timed ops; an older pack's: the fingers as bound)
+    let fingers = entry.and_then(|e| {
+        let h = e.hands.as_ref()?;
+        ch.add_motions(&kumite_fs::read(&assets.root.join("characters").join(&h.file)).ok()?).ok()?;
+        Some((Arc::new(kumite_game::hands::Poses::new(&ch, h)?), Arc::new(ops)))
+    });
+    // (Mokujin's stick and blades as in his fight as that fighter)
+    let hidden = Arc::new(if copier { kumite_game::copy_hidden(&ch, kumite_game::COPY_DEFAULT) } else { Vec::new() });
+    Ok((record, Arc::new(ch), clips, lift, height, size, room, fingers, hidden))
 }
 
 /// The cells (metres) a body's room is counted in.
 const ROOM_CELL: f32 = 0.1;
 
+/// The most a room may grow by dilation, in cells (round 11: a clip travelling further falls
+/// back to the per-frame room instead of growing past this).
+const ROOM_GROW_CAP: i32 = 32;
+
+/// The quarter metre of slack in cells, for a limb turning about a joint that stays put; the
+/// per-frame fallback dilates by this after skinning every frame.
+const ROOM_SLACK_CELLS: i32 = (0.25 / ROOM_CELL) as i32 + 1;
+
 impl Posers {
     /// One frame of the select `s`: who stands where (a new one, or one just picked, from its first frame), then a frame
     /// on.
     pub fn step(&mut self, assets: &kumite_assets::Assets, d: &Data, roster: &Roster, s: &Select) {
+        // (Round 23: take the finished preloads first — a body the worker parsed while the user
+        // was still on the select joins `loaded`, so moving to it does not stall the frame.)
+        while let Some((record, body)) = self.preload.poll_one() {
+            match body {
+                Some(Ok(body)) => {
+                    if !self.loaded.iter().any(|l| l.0 == record) {
+                        self.loaded.push(body);
+                    }
+                }
+                Some(Err(e)) => log::warn!("select model {record}: the preload failed: {e:#}"),
+                None => log::warn!("select model {record}: the preload panicked"),
+            }
+        }
         let progress = &if s.online.is_some() { Progress::online() } else { progress() };
         let wanted = if d.raw["select"]["models"].is_object() && !quick_select(d, progress) { s.posers(d, roster, progress) } else { vec![] };
         let before = self.shown.len();
@@ -3253,6 +3361,10 @@ impl Posers {
                 }
             }
         }
+        // (Round 23: preload the neighbours of each side's cursor — the characters the next
+        // move can reach — so the next move finds them already parsed. The first visit to a
+        // character still loads synchronously; the win is every move after the first.)
+        self.preload_neighbours(assets, d, roster, s);
         if moved {
             self.keep_apart(d, s.mode);
         }
@@ -3293,55 +3405,59 @@ impl Posers {
         }
     }
 
+    /// The movesets index, read once and shared: the first `load` reads +
+    /// parses it, later ones reuse the same `Arc` (or the same miss).
+    fn moveset_index(&mut self, assets: &kumite_assets::Assets) -> Option<Arc<kumite_sim::data::MovesetIndex>> {
+        self.moveset_index.get_or_insert_with(|| kumite_sim::data::load::<kumite_sim::data::MovesetIndex>(&assets.root.join("gamedata/movesets/index.json")).ok().map(Arc::new)).clone()
+    }
+
     /// Model `record` (character `id`) with its select clips (`select.models.motions[id]`), lift and room, loaded once.
+    /// (Round 23: the body moved to `load_body`, so a background Preloader job can load it with
+    /// owned inputs; this keeps the `loaded` cache and the once-per-visit moveset index.)
     fn load(&mut self, assets: &kumite_assets::Assets, d: &Data, record: usize, id: usize) -> anyhow::Result<Body> {
         if let Some(l) = self.loaded.iter().find(|l| l.0 == record) {
             return Ok(l.clone());
         }
-        // (Mokujin has none: the PS2 never stands him on the select, FRONTEND.md 3; here he stands as the fighter he
-        // is until his fight's first draw, 0x8002A40C)
-        let motions = &d.raw["select"]["models"]["motions"];
-        let names = if motions[id].is_null() && id as i64 == kumite_game::COPIER { &motions[kumite_game::COPY_DEFAULT as usize] } else { &motions[id] };
-        let mut ch = assets.character(record)?;
-        ch.select_look();
-        let mut clip = |k: usize| -> anyhow::Result<usize> {
-            let name = names[k].as_str().ok_or_else(|| anyhow::anyhow!("no select motions for character {id}"))?;
-            if ch.clip(name).is_none() {
-                // (a plain clip name only: one with a folder in it would read outside `motions/`)
-                anyhow::ensure!(std::path::Path::new(name).file_name() == Some(name.as_ref()), "a motion that is not a plain name: {name:?}");
-                ch.add_motions(&kumite_fs::read(&assets.root.join("motions").join(format!("{name}.glb")))?)?;
-            }
-            ch.clip(name).ok_or_else(|| anyhow::anyhow!("motions/{name}.glb holds no clip {name}"))
-        };
-        let clips = [clip(0)?, clip(1)?];
-        // (a third value, the Tekken 3 crossover's: the height its standing clip's top is lifted to, so a body shorter
-        // than Tekken Tag's (Gon) is in the picture; Tekken Tag's own stand on the floor)
-        let lift = names[2].as_f64().map_or(0.0, |h| {
-            let frames = ch.clips.get(clips[0]).map_or(0, |c| c.frames);
-            let top = (0..frames).flat_map(|f| ch.pose(clips[0], f, false)).map(|m| m.w_axis.y * 1000.0).fold(0.0, f32::max);
-            (h as f32 - top).max(0.0)
-        });
-        // (the body's height on the select by character, 0x437DE8)
-        let height = d.raw["select"]["models"]["heights"][id].as_f64().map(|h| h as f32);
-        // (its model's motion scale, player +0x500, and the select's scale by character, 0x437DA0; an older pack's: 1)
-        let index = kumite_sim::data::load::<kumite_sim::data::MovesetIndex>(&assets.root.join("gamedata/movesets/index.json")).ok();
-        let entry = index.and_then(|i| i.models.into_iter().find(|m| m.model_record == record));
-        let motion = entry.as_ref().and_then(|e| e.motion_scale).unwrap_or(4096);
-        let size = [motion as f32 / 4096.0, d.raw["select"]["models"]["scales"][id].as_f64().map_or(1.0, |s| s as f32 / 4096.0)];
-        let room = Arc::new(room(&ch, clips, size));
-        // (the hands' poses and the clips' timed ops; an older pack's: the fingers as bound)
-        let ops = &d.raw["select"]["models"]["ops"][id];
-        let ops: [Vec<[u32; 3]>; 2] = std::array::from_fn(|k| serde_json::from_value(ops[k].clone()).unwrap_or_default());
-        let fingers = entry.and_then(|e| {
-            let h = e.hands.as_ref()?;
-            ch.add_motions(&kumite_fs::read(&assets.root.join("characters").join(&h.file)).ok()?).ok()?;
-            Some((Arc::new(kumite_game::hands::Poses::new(&ch, h)?), Arc::new(ops)))
-        });
-        // (Mokujin's stick and blades as in his fight as that fighter)
-        let hidden = Arc::new(if motions[id].is_null() && id as i64 == kumite_game::COPIER { kumite_game::copy_hidden(&ch, kumite_game::COPY_DEFAULT) } else { Vec::new() });
-        let body = (record, Arc::new(ch), clips, lift, height, size, room, fingers, hidden);
+        let moveset = self.moveset_index(assets);
+        let body = load_body(assets, select_load(&d.raw["select"], moveset.as_deref(), record, id), record, id)?;
         self.loaded.push(body.clone());
         Ok(body)
+    }
+
+    /// Ask the background loader for the characters each side's cursor can reach next (round 23).
+    /// A side's cursor is a slot in `d.slots` (the grid; `Slot.next` is Up/Down/Left/Right), and a
+    /// hovered character is shown as its first costume — the same mapping `posers` uses — so the
+    /// preload is for the record the next move would want. Skipped: records already loaded or
+    /// pending, RANDOM/None slots, and sides that are done (their picks are fixed).
+    /// (Round 24, from Claude's reply #7: the Preloader now cancels. The wanted records are
+    /// collected first and every pending job that is not one of them is dropped — a flick
+    /// through characters used to queue a stale neighbour job per move, and the character the
+    /// user lands on waited behind them all.)
+    fn preload_neighbours(&mut self, assets: &kumite_assets::Assets, d: &Data, roster: &Roster, s: &Select) {
+        let moveset = self.moveset_index(assets);
+        let mut wanted: Vec<(usize, usize)> = Vec::new();
+        for side in s.sides.iter().filter(|side| side.player.is_some() && !side.done) {
+            let Some(cursor) = d.slots.get(side.cursor) else { continue };
+            for &next in cursor.next.iter().flatten() {
+                let Some(slot) = d.slots.get(next) else { continue };
+                let Some(c) = slot.character else { continue };
+                let Some(id) = roster.index_of(c) else { continue };
+                // (the hovered character: the first costume, as `posers` maps a hover)
+                let Some(record) = roster.by_id(c).and_then(|ch| ch.costumes.first().copied()) else { continue };
+                if !wanted.iter().any(|w| w.0 == record) {
+                    wanted.push((record, id));
+                }
+            }
+        }
+        self.preload.retain(|k| wanted.iter().any(|w| w.0 == *k));
+        for (record, id) in wanted {
+            if self.loaded.iter().any(|l| l.0 == record) || self.preload.is_pending(&record) {
+                continue;
+            }
+            let inputs = select_load(&d.raw["select"], moveset.as_deref(), record, id);
+            let owned_assets = assets.clone();
+            self.preload.request(record, move || load_body(&owned_assets, inputs, record, id));
+        }
     }
 
     /// Each one's node matrices and placement (metres): a pick's pose (alias 3) once, then alias 0 over and over, at
@@ -3392,28 +3508,102 @@ fn place(d: &Data, mode: u32, slot: usize, lift: f32, height: Option<f32>) -> gl
 }
 
 /// The room a body takes on the select: the middles of the cells its skinned mesh (corners and triangles' middles)
-/// reaches in any frame of the clips, in its own space.
+/// reaches in any frame of the clips, in its own space. The clips are idle motions, so one frame's skinned mesh,
+/// grown by how far any joint travels over the clips (plus a limb's turn about a joint that stays put), covers
+/// them: skinning every vertex of every frame was the select's hitch (a second or two per new character).
 fn room(ch: &kumite_assets::Character, clips: [usize; 2], scale: [f32; 2]) -> Vec<glam::Vec3> {
     // (a block of 128 x 64 x 128 cells about the feet, 16 cells of it under the floor; a point out of it counts at its
     // edge)
     let size = glam::IVec3::new(128, 64, 128);
     let low = glam::Vec3::new(-64.0, -16.0, -64.0);
-    let mut cells = vec![false; (size.x * size.y * size.z) as usize];
+    let at = |i: usize| glam::IVec3::new(i as i32 % size.x, i as i32 / size.x % size.y, i as i32 / (size.x * size.y));
+    let mark = |cells: &mut [bool], p: glam::Vec3| {
+        let k = ((p / ROOM_CELL).floor() - low).as_ivec3().clamp(glam::IVec3::ZERO, size - 1);
+        if let Some(cell) = cells.get_mut(((k.z * size.y + k.y) * size.x + k.x) as usize) {
+            *cell = true;
+        }
+    };
+    // (one frame's skinned mesh — its vertices and its triangles' middles — marked in the room)
+    let skin_frame = |clip: usize, frame: usize, cells: &mut [bool]| {
+        let pose = select_pose(ch, clip, frame, scale);
+        let skin = ch.skin_matrices(&pose, glam::Mat4::IDENTITY);
+        let skinned: Vec<glam::Vec3> = ch.vertices.iter().map(|v| (0..4).filter_map(|k| Some(skin.get(v.joints[k] as usize)?.transform_point3(v.pos.into()) * v.weights[k])).sum()).collect();
+        let middles = ch.indices.as_chunks::<3>().0.iter().filter_map(|&[a, b, c]| Some((*skinned.get(a as usize)? + *skinned.get(b as usize)? + *skinned.get(c as usize)?) / 3.0));
+        for p in skinned.iter().copied().chain(middles).filter(|p| p.is_finite()) {
+            mark(cells, p);
+        }
+    };
+    // (a fresh cell set per clip, dilated by that clip's own travel and OR-ed into the union:
+    // growing the union by the largest travel would dilate the first clip's already-dilated
+    // cells again and bloat the room)
+    let mut union = vec![false; (size.x * size.y * size.z) as usize];
     for c in clips {
-        for f in 0..ch.clips.get(c).map_or(0, |c| c.frames) {
-            let skin = ch.skin_matrices(&select_pose(ch, c, f, scale), glam::Mat4::IDENTITY);
-            let at: Vec<glam::Vec3> = ch.vertices.iter().map(|v| (0..4).filter_map(|k| Some(skin.get(v.joints[k] as usize)?.transform_point3(v.pos.into()) * v.weights[k])).sum()).collect();
-            let middles = ch.indices.as_chunks::<3>().0.iter().filter_map(|&[a, b, c]| Some((*at.get(a as usize)? + *at.get(b as usize)? + *at.get(c as usize)?) / 3.0));
-            for p in at.iter().copied().chain(middles).filter(|p| p.is_finite()) {
-                let k = ((p / ROOM_CELL).floor() - low).as_ivec3().clamp(glam::IVec3::ZERO, size - 1);
-                if let Some(cell) = cells.get_mut(((k.z * size.y + k.y) * size.x + k.x) as usize) {
-                    *cell = true;
+        let frames = ch.clips.get(c).map_or(0, |c| c.frames);
+        if frames == 0 {
+            continue;
+        }
+        let mut cells = vec![false; (size.x * size.y * size.z) as usize];
+        let first = select_pose(ch, c, 0, scale);
+        skin_frame(c, 0, &mut cells);
+        // (how far a joint's origin travels from the first frame over this clip: the room's
+        // growth, plus a quarter metre for a limb turning about a joint that stays put)
+        let mut travel = 0.0f32;
+        for f in 1..frames {
+            let pose = select_pose(ch, c, f, scale);
+            for (a, b) in first.iter().zip(pose.iter()) {
+                travel = travel.max((a.w_axis.truncate() - b.w_axis.truncate()).length());
+            }
+        }
+        let want = (travel + 0.25) / ROOM_CELL;
+        // (the <= also catches a NaN travel: it fails the test and falls back, instead of
+        // growing by nothing)
+        if want <= ROOM_GROW_CAP as f32 {
+            // (the room grown by the travel plus a limb's turn, one axis at a time — see `dilate`)
+            dilate(&mut cells, size, (want.ceil() as i32).clamp(0, ROOM_GROW_CAP));
+        } else {
+            // (a clip whose joints travel further than the room's growth can cover: fall back to the
+            // old per-frame room — skin every vertex of every frame — so the room is never too small;
+            // the 1-2 s hitch returns for this character only, on the select screen only)
+            log::warn!("room: clip {c} travels {travel:.2} m, over the {ROOM_GROW_CAP}-cell growth — falling back to the per-frame room");
+            for f in 1..frames {
+                skin_frame(c, f, &mut cells);
+            }
+            dilate(&mut cells, size, ROOM_SLACK_CELLS);
+        }
+        for (u, cell) in union.iter_mut().zip(cells.iter()) {
+            *u |= *cell;
+        }
+    }
+    union.iter().enumerate().filter(|c| *c.1).map(|(i, _)| (at(i).as_vec3() + low + 0.5) * ROOM_CELL).collect()
+}
+
+/// A room's cells grown by `grow` cells a way, one axis at a time: every marked cell covers the box of
+/// that radius about it, clamped to the block's edges. (Round 5: the growth used to stop at 8 cells, so
+/// a clip whose joints travel more than 0.55 m left the room smaller than the per-frame room it replaces
+/// — a poser could overlap another mid-motion. 32 cells (3.2 m) covers any select motion's travel with
+/// margin; the block itself bounds the growth.)
+fn dilate(cells: &mut [bool], size: glam::IVec3, grow: i32) {
+    for axis in 0..3 {
+        if grow == 0 {
+            return;
+        }
+        let step = [1, size.x, size.x * size.y][axis];
+        let len = [size.x, size.y, size.z][axis];
+        let mut grown = cells.to_vec();
+        for i in 0..cells.len() {
+            if !cells[i] {
+                continue;
+            }
+            let k = (i as i32 / step) % len;
+            for d in -grow..=grow {
+                let n = k + d;
+                if n >= 0 && n < len {
+                    grown[(i as i32 + d * step) as usize] = true;
                 }
             }
         }
+        cells.copy_from_slice(&grown);
     }
-    let at = |i: usize| glam::IVec3::new(i as i32 % size.x, i as i32 / size.x % size.y, i as i32 / (size.x * size.y));
-    cells.iter().enumerate().filter(|c| *c.1).map(|(i, _)| (at(i).as_vec3() + low + 0.5) * ROOM_CELL).collect()
 }
 
 /// Cells as balls about their middles: they touch closer than a cell's diagonal.
@@ -6911,7 +7101,9 @@ mod tests {
                     }
                 })
                 .collect();
-            let mut p = Posers { shown, loaded: vec![] };
+            // (round 20: `..Default::default()` so the next field added to `Posers` does not
+            // break this literal again — Claude's code reply #5)
+            let mut p = Posers { shown, loaded: vec![], ..Default::default() };
             p.keep_apart(&d, mode);
             let at: Vec<Vec<glam::Vec3>> = p.shown.iter().map(|m| m.room.iter().map(|&c| m.shift + place(&d, mode, m.slot, m.lift, m.height).transform_point3(c)).collect()).collect();
             for i in 0..at.len() {
@@ -6949,5 +7141,166 @@ mod tests {
         let mut big: Vec<usize> = (0..bodies.len()).collect();
         big.sort_by_key(|&b| std::cmp::Reverse(bodies[b].5.len()));
         stand(0, &[(0, big[0]), (1, big[1]), (2, big[2]), (3, big[3])]);
+    }
+
+    /// The room's growth covers the box about a marked cell, clamped to the block's edges, and leaves
+    /// the room alone when it grows by nothing.
+    #[test]
+    fn the_rooms_growth_covers_its_box() {
+        let size = glam::IVec3::new(5, 4, 3);
+        let at = |x: i32, y: i32, z: i32| ((z * size.y + y) * size.x + x) as usize;
+        // (the middle cell (2, 1, 1), grown by one: a 3 x 3 x 3 box about it)
+        let mut cells = vec![false; (5 * 4 * 3) as usize];
+        cells[at(2, 1, 1)] = true;
+        dilate(&mut cells, size, 1);
+        for (i, c) in cells.iter().enumerate() {
+            let (x, y, z) = (i as i32 % 5, i as i32 / 5 % 4, i as i32 / 20);
+            assert_eq!(*c, (1..=3).contains(&x) && (0..=2).contains(&y) && (0..=2).contains(&z), "cell {x},{y},{z}");
+        }
+        // (a corner cell grows only inwards)
+        let mut edge = vec![false; (5 * 4 * 3) as usize];
+        edge[at(0, 0, 0)] = true;
+        dilate(&mut edge, size, 2);
+        assert!(edge[at(0, 0, 0)] && edge[at(2, 0, 0)] && edge[at(0, 2, 0)] && edge[at(0, 0, 2)]);
+        assert!(!edge[at(4, 0, 0)] && !edge[at(0, 3, 0)] && !edge[at(0, 3, 2)]);
+        // (no growth: untouched)
+        let mut still = vec![false; (5 * 4 * 3) as usize];
+        still[at(2, 1, 1)] = true;
+        dilate(&mut still, size, 0);
+        assert_eq!(still.iter().filter(|c| **c).count(), 1);
+    }
+
+    /// One marked cell, grown by two: the full 5 x 5 x 5 box about it — the one-axis-at-a-time
+    /// passes each read the previous pass's output, so the growth is the box, not a cross.
+    #[test]
+    fn the_rooms_growth_makes_the_whole_box() {
+        let size = glam::IVec3::new(5, 5, 5);
+        let mut cells = vec![false; 125];
+        cells[62] = true; // the middle cell (2, 2, 2)
+        dilate(&mut cells, size, 2);
+        assert!(cells.iter().all(|c| *c), "all 125 cells");
+    }
+
+    /// The growth is the full box about each marked cell, clamped to the block: compare against
+    /// a brute-force box on random blocks (round 11, from Claude's code reply, adapted to the
+    /// real types — `&mut [bool]` and `glam::IVec3`).
+    #[test]
+    fn dilate_matches_a_brute_force_box_on_random_blocks() {
+        let n = 8i32;
+        let size = glam::IVec3::new(n, n, n);
+        let idx = |x: i32, y: i32, z: i32| ((z * size.y + y) * size.x + x) as usize;
+        let brute = |cells: &[bool], g: i32| -> Vec<bool> {
+            let mut out = vec![false; cells.len()];
+            for z in 0..n {
+                for y in 0..n {
+                    for x in 0..n {
+                        if !cells[idx(x, y, z)] {
+                            continue;
+                        }
+                        for dz in (z - g).max(0)..=(z + g).min(n - 1) {
+                            for dy in (y - g).max(0)..=(y + g).min(n - 1) {
+                                for dx in (x - g).max(0)..=(x + g).min(n - 1) {
+                                    out[idx(dx, dy, dz)] = true;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            out
+        };
+        let mut s = 0x9E37_79B9_7F4A_7C15u64;
+        let mut next = move || {
+            s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (s >> 33) as u32
+        };
+        for g in 0..=3i32 {
+            for _ in 0..8 {
+                let cells0: Vec<bool> = (0..(n * n * n) as usize).map(|_| next() % 23 == 0).collect();
+                let want = brute(&cells0, g);
+                let mut got = cells0.clone();
+                dilate(&mut got, size, g);
+                assert_eq!(got, want, "grow {g}");
+            }
+        }
+    }
+
+    /// The movesets index is read + parsed once per select visit, not once per
+    /// character: two calls share the same `Arc`, and a missing index is the
+    /// same cached miss (an older pack's: the defaults apply, without a
+    /// re-read on every new character).
+    #[test]
+    fn the_moveset_index_is_read_once_per_select_visit() {
+        let dir = std::env::temp_dir().join(format!("openkumite-moveset-index-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("gamedata/movesets")).unwrap();
+        std::fs::write(dir.join("manifest.json"), r#"{"format": 8}"#).unwrap();
+        std::fs::write(dir.join("gamedata/movesets/index.json"), r#"{"models": [{"model_record": 7, "glb": "m.glb", "moveset_file": "s.json", "moveset_id": 1, "motion_scale": 2048}]}"#).unwrap();
+        let assets = kumite_assets::Assets::new(&dir).unwrap();
+        let mut posers = Posers::default();
+        let first = posers.moveset_index(&assets).unwrap();
+        let second = posers.moveset_index(&assets).unwrap();
+        assert!(std::sync::Arc::ptr_eq(&first, &second), "one parse, shared");
+        assert_eq!(first.models.iter().find(|m| m.model_record == 7).and_then(|m| m.motion_scale), Some(2048));
+        let _ = std::fs::remove_dir_all(&dir);
+        // (a missing index: the miss itself is cached, not re-read)
+        let bare = std::env::temp_dir().join(format!("openkumite-moveset-index-bare-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&bare);
+        std::fs::create_dir_all(&bare).unwrap();
+        std::fs::write(bare.join("manifest.json"), r#"{"format": 8}"#).unwrap();
+        let bare_assets = kumite_assets::Assets::new(&bare).unwrap();
+        let mut empty = Posers::default();
+        assert!(empty.moveset_index(&bare_assets).is_none());
+        assert!(empty.moveset_index(&bare_assets).is_none());
+        assert!(empty.moveset_index.is_some(), "the miss is cached");
+        let _ = std::fs::remove_dir_all(&bare);
+    }
+
+    /// `select_load` extracts the per-character values the background job needs: the motion
+    /// names, height, scale and ops from the select JSON, and the moveset entry for the record
+    /// (or the defaults when the index has none).
+    #[test]
+    fn select_load_extracts_the_per_character_values() {
+        let select = serde_json::json!({
+            "models": {
+                "motions": [["stand.glb", "pick.glb", 0.0], ["other.glb", "pick2.glb", 1.5]],
+                "heights": [null, 1.75],
+                "scales": [4096, 2048],
+                "ops": [[[], []], [[[1, 2, 3]], []]],
+            }
+        });
+        let moveset = kumite_sim::data::MovesetIndex {
+            models: vec![kumite_sim::data::ModelEntry {
+                model_record: 7,
+                glb: "m.glb".to_string(),
+                moveset_file: "s.json".to_string(),
+                moveset_id: 1,
+                hands: None,
+                face: None,
+                motion_scale: Some(2048),
+            }],
+        };
+        let got = select_load(&select, Some(&moveset), 7, 1);
+        assert_eq!(got.names, serde_json::json!(["other.glb", "pick2.glb", 1.5]));
+        assert!(!got.copier, "not the copier");
+        assert_eq!(got.height, Some(1.75));
+        assert_eq!(got.scale, 0.5, "2048 / 4096");
+        assert_eq!(got.ops, [vec![[1, 2, 3]], vec![]]);
+        assert_eq!(got.entry.as_ref().and_then(|e| e.motion_scale), Some(2048));
+        // (a character the index has no entry for: the defaults apply, no entry)
+        let plain = select_load(&select, Some(&moveset), 99, 0);
+        assert_eq!(plain.names, serde_json::json!(["stand.glb", "pick.glb", 0.0]));
+        assert_eq!(plain.height, None);
+        assert_eq!(plain.scale, 1.0, "4096 / 4096");
+        assert!(plain.entry.is_none());
+        // (the copier: no motions of his own, so he stands as the fighter he is — COPY_DEFAULT's names)
+        let mut motions = vec![serde_json::json!(["stand.glb", "pick.glb", 0.0]); 16];
+        motions[kumite_game::COPY_DEFAULT as usize] = serde_json::json!(["stand9.glb", "pick9.glb", 0.0]);
+        motions[kumite_game::COPIER as usize] = serde_json::Value::Null;
+        let copier = serde_json::json!({ "models": { "motions": motions, "heights": [], "scales": [], "ops": [] } });
+        let got = select_load(&copier, None, 7, kumite_game::COPIER as usize);
+        assert!(got.copier, "the copier");
+        assert_eq!(got.names, serde_json::json!(["stand9.glb", "pick9.glb", 0.0]));
+        assert!(got.entry.is_none(), "no moveset: no entry");
     }
 }

@@ -1471,7 +1471,7 @@ mod tests {
                         s.frame(ctx, st);
                     });
                     let cam = kumite_render::Camera::new(glam::Vec3::Z, glam::Vec3::ZERO, 1.0);
-                    r.render_with(&cam, &[], &[], &[], None, &[], Some(&mut frame)).unwrap();
+                    r.render_with(&cam, &[], &[], &[], None, &[], None, &[], Some(&mut frame)).unwrap();
                 }
                 let img = r.capture().unwrap();
                 crate::write_png(&dir.join(format!("{name}{tag}.png")), &img).unwrap();

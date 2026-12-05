@@ -165,7 +165,7 @@ fn render(r: &mut Renderer, fighters: &[(&Character, Vec<Mat4>)], name: &str) {
     }
     let mut cam = Camera::new(Vec3::new(0.0, 1.0, 4.2), Vec3::new(0.0, 0.8, 0.0), 0.8);
     cam.background = Some([70, 80, 100]);
-    r.render_with(&cam, &[], &[], &gpu.iter().collect::<Vec<_>>(), None, &[], None).unwrap();
+    r.render_with(&cam, &[], &[], &[], None, &gpu.iter().collect::<Vec<_>>(), None, &[], None).unwrap();
     let img = r.capture().unwrap();
     let path = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(name);
     let mut enc = png::Encoder::new(std::fs::File::create(&path).unwrap(), img.width, img.height);

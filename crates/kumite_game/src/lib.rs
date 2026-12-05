@@ -629,14 +629,24 @@ pub struct Actor {
 
 impl Actor {
     pub fn load(assets: &Assets, record: usize) -> Result<Self> {
+        // (round 25: timing the shared re-reads against the body, to decide LoadShared —
+        // whether parsing rules/index/moves/roster once per session is worth building.
+        // Four jobs repeat them four times, where the old Game::load did them once for
+        // two models. The device log's load-fighters line times the whole load; these
+        // lines split it. `web_time` because std::time::Instant panics on wasm.)
+        let start = web_time::Instant::now();
         let gd = assets.root.join("gamedata");
         let rules: serde_json::Value = kumite_sim::data::load(&gd.join("rules.json"))?;
         let index: MovesetIndex = kumite_sim::data::load(&gd.join("movesets/index.json"))?;
         // (Tekken Tag: the whole move table is the common set)
         let common = kumite_sim::data::move_count(&gd.join(if rules["dialect"] == "ttt" { "moves.json" } else { "movesets/common.json" }))?;
+        let shared = start.elapsed();
         let (body, moveset) = load_body(assets, record, &rules, &index, common)?;
+        let body_elapsed = start.elapsed() - shared;
         let roster: serde_json::Value = kumite_sim::data::load(&gd.join("roster.json")).unwrap_or_default();
+        let roster_elapsed = start.elapsed() - shared - body_elapsed;
         let character = roster["selections"]["entries"].as_array().into_iter().flatten().find(|e| e["model_record"].as_u64() == Some(record as u64)).and_then(|e| e["character"].as_i64());
+        log::info!("Actor::load record {record}: shared reads {shared:?}, body {body_elapsed:?}, roster {roster_elapsed:?}");
         Ok(Self { body: Arc::new(body), moveset, character })
     }
 }
@@ -930,18 +940,35 @@ pub struct BallSetup {
 
 impl Game {
     pub fn load(assets: &Assets, models: [usize; 2]) -> Result<Self> {
+        Self::load_with(assets, models, [None, None])
+    }
+
+    /// Load a fight, reusing fighters already parsed on a worker (round 24, Design 2):
+    /// a `Some(actor)` entry's body + moveset are used as-is — the same `load_body` work,
+    /// done before the loading screen instead of during it — and a `None` entry loads
+    /// synchronously, as `load` does. The caller drains the Preloader first and passes
+    /// `None` for fighters that are not ready yet, so the main thread never blocks on a
+    /// receive. (The cache key is the model record alone: `Actor::load` depends on
+    /// nothing else — costume, side and moveset variant are all fixed by the record.)
+    pub fn load_with(assets: &Assets, models: [usize; 2], preloaded: [Option<Actor>; 2]) -> Result<Self> {
         let gd = assets.root.join("gamedata");
         let rules: serde_json::Value = kumite_sim::data::load(&gd.join("rules.json"))?;
         let index: MovesetIndex = kumite_sim::data::load(&gd.join("movesets/index.json"))?;
         let data = Arc::new(GameData::load(&gd)?);
         let mut movesets = Vec::new();
         let mut bodies = Vec::new();
-        for record in models {
-            let (body, moveset) = load_body(assets, record, &rules, &index, data.common.moves.len())?;
+        for (i, record) in models.iter().enumerate() {
+            let (body, moveset) = match &preloaded[i] {
+                Some(actor) => (Arc::clone(&actor.body), Arc::clone(&actor.moveset)),
+                None => {
+                    let (body, moveset) = load_body(assets, *record, &rules, &index, data.common.moves.len())?;
+                    (Arc::new(body), moveset)
+                }
+            };
             movesets.push(moveset);
             bodies.push(body);
         }
-        let [b0, b1]: [Body; 2] = bodies.try_into().map_err(|_| anyhow::anyhow!("two fighters"))?;
+        let [b0, b1]: [Arc<Body>; 2] = bodies.try_into().map_err(|_| anyhow::anyhow!("two fighters"))?;
         let camera = gd.join("camera.json");
         let camera_data = Arc::new(if kumite_fs::exists(&camera) { CameraData::load(&camera)? } else { CameraData::provisional()? });
         let roster: serde_json::Value = kumite_sim::data::load(&gd.join("roster.json")).unwrap_or_default();
@@ -951,7 +978,7 @@ impl Game {
         let rounds = if kumite_fs::exists(&rounds) { Some(bout::RoundRules::load(&rounds)?) } else { None };
         let mut game = Self {
             fight: Fight::new(data.clone(), movesets[0].clone(), movesets[1].clone()),
-            bodies: [Arc::new(b0), Arc::new(b1)],
+            bodies: [b0, b1],
             camera: FightCamera::new(camera_data, false, 0, true),
             camera_mode: CameraMode::Fight,
             intro: None,
@@ -2737,4 +2764,25 @@ pub fn parse_script(s: &str) -> Result<Vec<Pad>> {
         out.extend(std::iter::repeat_n(p, n));
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod send_checks {
+    // Compile-time only (round 24, from Claude's reply #7): fails to build if Actor/Body/Moveset
+    // holds an Rc, a RefCell-shared handle or a raw pointer. The error names the field that
+    // blocks Send. This is the check that unblocks the load-fighters Preloader (Design 2):
+    // the worker thread can only carry Send values.
+    fn needs_send<T: Send>() {}
+    #[test]
+    fn actor_is_send() {
+        needs_send::<super::Actor>();
+    }
+    #[test]
+    fn body_is_send() {
+        needs_send::<super::Body>();
+    }
+    #[test]
+    fn moveset_is_send() {
+        needs_send::<super::Moveset>();
+    }
 }

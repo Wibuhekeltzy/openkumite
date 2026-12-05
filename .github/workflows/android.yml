@@ -1,3 +1,10 @@
+# The Android APK (packaging/android/build.sh), signed with the release key (the repository's secrets):
+# a phone updates the installed app only from an APK signed by the same key. The debug key
+# (~/.android/debug.keystore) is made fresh on every runner, so a debug-signed APK can never be
+# updated by the next build — this workflow FAILS without the release key instead of silently
+# signing with it. One uninstall is needed to move from the debug-signed builds onto this key;
+# after that, every build from here updates the installed app, and the converted game data in the
+# app's files folder survives.
 name: android
 on: workflow_dispatch
 jobs:
@@ -13,7 +20,43 @@ jobs:
         with:
           targets: aarch64-linux-android
       - run: cargo install cargo-ndk
-      - run: sh packaging/android/build.sh
+      - name: The APK, signed with the release key
+        env:
+          KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          # (the alias is no secret: as one, every "openkumite" in the logs came out masked)
+          ANDROID_KEY_ALIAS: openkumite
+        run: |
+          if [ -z "$KEYSTORE_BASE64" ]; then
+            echo "::error::no release key (ANDROID_KEYSTORE_BASE64): refusing to sign with a debug key — a debug-signed APK could never be updated by the next build"
+            exit 1
+          fi
+          printf '%s' "$KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/release.jks"
+          trap 'rm -f "$RUNNER_TEMP/release.jks"' EXIT
+          export ANDROID_KEYSTORE="$RUNNER_TEMP/release.jks"
+          ANDROID_NDK_HOME="$ANDROID_NDK_LATEST_HOME" sh packaging/android/build.sh
+          rm -f "$RUNNER_TEMP/release.jks"
+          "$(find "$ANDROID_HOME/build-tools" -mindepth 1 -maxdepth 1 | sort -V | tail -1)/apksigner" verify --print-certs target/android/openkumite.apk | grep -i "certificate DN"
+      # (round 20, from Claude's code reply #5: pin the signing certificate, so a silently
+      # changed key — a re-created keystore, a wrong secret, a copy-paste error — fails the
+      # build instead of failing on the phone as another uninstall. Until the repository
+      # variable ANDROID_CERT_SHA256 is set, this only prints the digest to pin.)
+      - name: Pin the signing certificate
+        env:
+          EXPECTED_SHA256: ${{ vars.ANDROID_CERT_SHA256 }}
+        run: |
+          set -euo pipefail
+          apk=target/android/openkumite.apk
+          apksigner="$(find "$ANDROID_HOME/build-tools" -mindepth 1 -maxdepth 1 | sort -V | tail -1)/apksigner"
+          actual=$("$apksigner" verify --print-certs "$apk" | sed -n 's/^.*certificate SHA-256 digest: //p' | head -n 1 | tr -d '[:space:]' | tr 'A-F' 'a-f')
+          [ -n "$actual" ] || { echo "::error::could not read the signing certificate"; exit 1; }
+          expected=$(printf '%s' "${EXPECTED_SHA256:-}" | tr 'A-F' 'a-f')
+          if [ -z "$expected" ]; then
+            echo "::notice::no pinned digest yet: after this build installs, set repository variable ANDROID_CERT_SHA256 to $actual"
+          elif [ "$actual" != "$expected" ]; then
+            echo "::error::certificate $actual is not the pinned $expected; this build could not install over the last one"
+            exit 1
+          fi
       - uses: actions/upload-artifact@v4
         with:
           name: openkumite-apk

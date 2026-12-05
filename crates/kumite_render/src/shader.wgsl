@@ -64,6 +64,10 @@ struct Globals {
 @group(1) @binding(0) var tex: texture_2d<f32>;
 @group(1) @binding(1) var samp: sampler;
 @group(2) @binding(0) var<uniform> bones: array<mat4x4<f32>, 161>;
+// A sky mesh's rigid transform for this frame (a stage's turning part, the Bowl's ball and pins, an ending's held
+// props): the matrix the CPU used to bake into its vertices, now applied here, so only the matrix is uploaded;
+// identity for a mesh that never moves.
+@group(2) @binding(1) var<uniform> spin: mat4x4<f32>;
 
 struct VsOut {
     @builtin(position) clip: vec4<f32>,
@@ -468,18 +472,28 @@ fn vs_backdrop(@location(0) pos: vec3<f32>, @location(1) uv: vec2<f32>, @locatio
 fn vs_sky(@location(0) pos: vec3<f32>, @location(1) uv: vec2<f32>, @location(2) color: vec4<f32>,
           @location(3) cell: vec4<f32>, @location(4) normal: vec4<f32>) -> VsOut {
     var o: VsOut;
-    o.clip = g.sky_view_proj * vec4(pos, 1.0);
+    // (a turning part's vertices turned by its frame's matrix; the matrix is the identity for a mesh that never
+    // moves, so this is exact there — and the ground and reflection tests below use the turned position, as the
+    // baked vertices they replace were already turned)
+    let p = (spin * vec4(pos, 1.0)).xyz;
+    o.clip = g.sky_view_proj * vec4(p, 1.0);
     // (a unit drum around the eye: w is the depth, its height not changing it; y times it keeps a row at one height)
-    if (g.sky_eye.w > 0.5) { o.clip = g.sky_view_proj * vec4(pos.x, pos.y * o.clip.w, pos.z, 1.0); }
+    if (g.sky_eye.w > 0.5) { o.clip = g.sky_view_proj * vec4(p.x, p.y * o.clip.w, p.z, 1.0); }
     // (an arcade scene's ground, 5 cm under the floor, drawn over it: its depth where the eye's ray to it crosses a
     // centimetre over the floor)
     let e = g.sky_eye.xyz;
-    if (g.gamma.y > 0.5 && pos.y < 0.0 && pos.y > -0.06 && e.y > 0.01) {
-        let r = g.sky_view_proj * vec4(e + (pos - e) * (e.y - 0.01) / (e.y - pos.y), 1.0);
+    if (g.gamma.y > 0.5 && p.y < 0.0 && p.y > -0.06 && e.y > 0.01) {
+        let r = g.sky_view_proj * vec4(e + (p - e) * (e.y - 0.01) / (e.y - p.y), 1.0);
         o.clip.z = r.z / r.w * o.clip.w;
     }
     o.dropped = select(0.0, 1.0, cut_near(o.clip.w, cell));
-    o.uv = env_uv(uv, normal, pos, g.sky_eye.xyz);
+    // (the normal turned by the same spin as the position: env-mapping reflects about the turned
+    // normal, as the old CPU path should have done — the spin is a pure rotation about a pivot,
+    // so its upper 3x3 turns normals correctly, and it is a no-op for the identity spin, so
+    // meshes that never move are untouched)
+    let spin3 = mat3x3<f32>(spin[0].xyz, spin[1].xyz, spin[2].xyz);
+    let n = vec4(spin3 * normal.xyz, normal.w);
+    o.uv = env_uv(uv, n, p, g.sky_eye.xyz);
     o.fog = fog_of(normal, o.clip.w);
     o.color = color;
     o.world = vec3(0.0);
