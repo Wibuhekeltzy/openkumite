@@ -8,6 +8,7 @@
 //! Space: glTF metres, y up (the converters already applied the original hardware → glTF axis change).
 
 pub mod avi;
+pub mod probe;
 
 use anyhow::{bail, Context, Result};
 use glam::{Mat4, Quat, Vec3};
@@ -242,6 +243,18 @@ pub struct Character {
     pub slots: Vec<[i32; 3]>,
 }
 
+fn exact_array_chunks<T: Copy + Default, const N: usize>(mut values: impl ExactSizeIterator<Item = T>) -> Vec<[T; N]> {
+    let mut chunks = Vec::with_capacity(values.len() / N);
+    loop {
+        let mut chunk = [T::default(); N];
+        for value in &mut chunk {
+            let Some(next) = values.next() else { return chunks };
+            *value = next;
+        }
+        chunks.push(chunk);
+    }
+}
+
 impl Character {
     pub fn load(path: &Path) -> Result<Self> {
         let bytes = kumite_fs::read(path).with_context(|| format!("loading {}", path.display()))?;
@@ -297,22 +310,23 @@ impl Character {
         for prim in mesh.iter().flat_map(|m| m.primitives()) {
             let r = prim.reader(get);
             let base = vertices.len() as u32;
-            let pos: Vec<[f32; 3]> = r.read_positions().context("positions")?.collect();
-            let uv: Vec<[f32; 2]> = r.read_tex_coords(0).context("uv")?.into_f32().collect();
-            let jo: Vec<[u16; 4]> = r.read_joints(0).context("joints")?.into_u16().collect();
-            let we: Vec<[f32; 4]> = r.read_weights(0).context("weights")?.into_f32().collect();
-            let nm: Vec<[f32; 3]> = r.read_normals().map(|n| n.collect()).unwrap_or_default();
-            let look = |k| -> Vec<[f32; 2]> { r.read_tex_coords(k).map(|t| t.into_f32().collect()).unwrap_or_default() };
-            let (l1, l2) = (look(1), look(2));
-            if uv.len() < pos.len() || jo.len() < pos.len() || we.len() < pos.len() || jo.iter().flatten().any(|&j| j as usize >= joints.len()) {
+            let pos = r.read_positions().context("positions")?;
+            let uv = r.read_tex_coords(0).context("uv")?.into_f32();
+            let jo = r.read_joints(0).context("joints")?.into_u16();
+            let we = r.read_weights(0).context("weights")?.into_f32();
+            let mut nm = r.read_normals();
+            let mut l1 = r.read_tex_coords(1).map(|t| t.into_f32());
+            let mut l2 = r.read_tex_coords(2).map(|t| t.into_f32());
+            let pos_len = pos.len();
+            if uv.len() < pos_len || jo.len() < pos_len || we.len() < pos_len || jo.clone().flatten().any(|j| j as usize >= joints.len()) {
                 bail!("a primitive's attributes disagree");
             }
-            for (i, (((&pos, &uv), &joints), &weights)) in pos.iter().zip(&uv).zip(&jo).zip(&we).enumerate() {
-                let ([a, b], [c, d]) = (l1.get(i).copied().unwrap_or_default(), l2.get(i).copied().unwrap_or_default());
-                vertices.push(SkinVertex { pos, uv, joints, weights, normal: nm.get(i).copied().unwrap_or_default(), look: [a, b, c, d] });
+            for (((pos, uv), joints), weights) in pos.zip(uv).zip(jo).zip(we) {
+                let ([a, b], [c, d]) = (l1.as_mut().and_then(|n| n.next()).unwrap_or_default(), l2.as_mut().and_then(|n| n.next()).unwrap_or_default());
+                vertices.push(SkinVertex { pos, uv, joints, weights, normal: nm.as_mut().and_then(|n| n.next()).unwrap_or_default(), look: [a, b, c, d] });
             }
             let prim_indices: Vec<u32> = r.read_indices().context("indices")?.into_u32().collect();
-            if prim_indices.iter().any(|&i| i as usize >= pos.len()) {
+            if prim_indices.iter().any(|&i| i as usize >= pos_len) {
                 bail!("an index past the vertices");
             }
             let to = match (prim.material().alpha_mode(), prim.material().name()) {
@@ -328,7 +342,7 @@ impl Character {
         for b in &mut blended {
             indices.append(b);
         }
-        let texture = if motions_only { Image { width: 0, height: 0, rgba: Vec::new() } } else { to_image(images.first().context("no texture")?)? };
+        let texture = if motions_only { Image { width: 0, height: 0, rgba: Vec::new() } } else { to_image(images.into_iter().next().context("no texture")?)? };
         let mut clips = Vec::new();
         for a in doc.animations() {
             let mut clip =
@@ -339,16 +353,14 @@ impl Character {
                 .and_then(|i| doc.accessors().nth(i as usize))
                 .filter(|a| a.data_type() == gltf::accessor::DataType::U16 && a.dimensions() == gltf::accessor::Dimensions::Scalar)
             {
-                let v: Vec<u16> = gltf::accessor::Iter::<u16>::new(acc, get).map(Iterator::collect).unwrap_or_default();
-                clip.angles = v.as_chunks::<57>().0.to_vec();
+                clip.angles = gltf::accessor::Iter::<u16>::new(acc, get).map(exact_array_chunks::<u16, 57>).unwrap_or_default();
             }
             if let Some(acc) = extras["channels"]
                 .as_u64()
                 .and_then(|i| doc.accessors().nth(i as usize))
                 .filter(|a| a.data_type() == gltf::accessor::DataType::I16 && a.dimensions() == gltf::accessor::Dimensions::Scalar)
             {
-                let v: Vec<i16> = gltf::accessor::Iter::<i16>::new(acc, get).map(Iterator::collect).unwrap_or_default();
-                clip.channels = v.as_chunks::<49>().0.to_vec();
+                clip.channels = gltf::accessor::Iter::<i16>::new(acc, get).map(exact_array_chunks::<i16, 49>).unwrap_or_default();
             }
             for ch in a.channels() {
                 let r = ch.reader(get);
@@ -486,9 +498,23 @@ impl Character {
     /// World matrix of every node for frame `frame` of clip `clip` (rest pose for nodes without a track).
     /// `lock_root_xz` removes horizontal root motion (the simulation moves the fighter itself).
     pub fn pose(&self, clip: usize, frame: usize, lock_root_xz: bool) -> Vec<Mat4> {
+        let mut world = Vec::new();
+        self.pose_into(clip, frame, lock_root_xz, &mut world);
+        world
+    }
+
+    /// [`Character::pose`] written into `out` (cleared first, capacity retained:
+    /// round 35, DeepSeek retained-scratch job). Bit-identical to `pose` — the
+    /// same writes in the same order over the same identity start.
+    pub fn pose_into(&self, clip: usize, frame: usize, lock_root_xz: bool, out: &mut Vec<Mat4>) {
+        // (round 31: exact-repeat counting for the game-step probe; off by
+        // default, one relaxed load when off, nothing reads it back)
+        crate::probe::note_pose(self.nodes.len(), std::ptr::from_ref(self) as usize, 0, clip, frame, lock_root_xz);
         let c = &self.clips[clip];
         let f = frame.min(c.frames.saturating_sub(1));
-        let mut world = vec![Mat4::IDENTITY; self.nodes.len()];
+        out.clear();
+        out.resize(self.nodes.len(), Mat4::IDENTITY);
+        let world = out;
         for &i in &self.order {
             let n = &self.nodes[i];
             let r = c.rotations[i].as_ref().map_or(n.rotation, |v| v[f.min(v.len() - 1)]);
@@ -503,16 +529,25 @@ impl Character {
             };
             world[i] = n.parent.map_or(local, |p| world[p] * local);
         }
-        world
     }
 
     /// Like [`Character::pose`], but playing another character's clip on this skeleton: tracks are matched by
     /// node name (the original's skeletons share their joint names); bones the other character lacks keep their
     /// rest pose, and only the root takes the other clip's translation (bone lengths stay this character's).
     pub fn pose_from(&self, other: &Character, clip: usize, frame: usize, lock_root_xz: bool) -> Vec<Mat4> {
+        let mut world = Vec::new();
+        self.pose_from_into(other, clip, frame, lock_root_xz, &mut world);
+        world
+    }
+
+    /// [`Character::pose_from`] written into `out` (round 35, as [`Character::pose_into`]).
+    pub fn pose_from_into(&self, other: &Character, clip: usize, frame: usize, lock_root_xz: bool, out: &mut Vec<Mat4>) {
+        crate::probe::note_pose(self.nodes.len(), std::ptr::from_ref(self) as usize, std::ptr::from_ref(other) as usize, clip, frame, lock_root_xz);
         let c = &other.clips[clip];
         let f = frame.min(c.frames.saturating_sub(1));
-        let mut world = vec![Mat4::IDENTITY; self.nodes.len()];
+        out.clear();
+        out.resize(self.nodes.len(), Mat4::IDENTITY);
+        let world = out;
         for &i in &self.order {
             let n = &self.nodes[i];
             let j = other.nodes.iter().position(|o| o.name == n.name);
@@ -530,7 +565,6 @@ impl Character {
             let local = Mat4::from_rotation_translation(r, t);
             world[i] = n.parent.map_or(local, |p| world[p] * local);
         }
-        world
     }
 
     /// This body with `donor`'s clips in place of its own (the copying character): each track goes to the node of
@@ -589,7 +623,61 @@ impl Character {
 
     /// Skinning matrices (joint world × inverse bind) for a node pose, with a placement transform applied.
     pub fn skin_matrices(&self, node_world: &[Mat4], placement: Mat4) -> Vec<Mat4> {
-        self.joints.iter().zip(&self.inverse_bind).map(|(&j, ibm)| placement * node_world[j] * *ibm).collect()
+        let mut out = Vec::new();
+        self.skin_matrices_into(node_world, placement, &mut out);
+        out
+    }
+
+    /// [`Character::skin_matrices`] written into `out` (cleared first, capacity
+    /// retained: round 35). Bit-identical — same zip, same multiply order.
+    pub fn skin_matrices_into(&self, node_world: &[Mat4], placement: Mat4, out: &mut Vec<Mat4>) {
+        out.clear();
+        out.extend(self.joints.iter().zip(&self.inverse_bind).map(|(&j, ibm)| placement * node_world[j] * *ibm));
+    }
+}
+
+/// Retained pose/skin vectors for one call-site loop (round 35, DeepSeek
+/// retained-scratch job): reused across frames, so steady-state growth is 0
+/// and the per-frame pose/skin allocations are gone. `grew` counts the calls
+/// where a vector's capacity had to grow — the device log flushes it once a
+/// second; anything above 0 in steady state means a character swap (or the
+/// scratch being recreated, an ownership bug).
+#[derive(Clone, Debug, Default)]
+pub struct PoseScratch {
+    pub pose: Vec<Mat4>,
+    pub skin: Vec<Mat4>,
+    grew: u32,
+}
+
+impl PoseScratch {
+    /// Fill `self.pose` for `ch` (see [`Character::pose_into`]).
+    pub fn pose(&mut self, ch: &Character, clip: usize, frame: usize, lock_root_xz: bool) {
+        let before = self.pose.capacity();
+        ch.pose_into(clip, frame, lock_root_xz, &mut self.pose);
+        self.grew += u32::from(self.pose.capacity() > before);
+    }
+
+    /// Fill `self.skin` from `self.pose` (see [`Character::skin_matrices_into`]).
+    pub fn skin(&mut self, ch: &Character, placement: Mat4) {
+        let before = self.skin.capacity();
+        // (the pose is taken out so skin can read it while writing self.skin)
+        let pose = std::mem::take(&mut self.pose);
+        ch.skin_matrices_into(&pose, placement, &mut self.skin);
+        self.pose = pose;
+        self.grew += u32::from(self.skin.capacity() > before);
+    }
+
+    /// Fill `self.skin` from a pose held elsewhere (the fighters' draw: the
+    /// pose comes from the game, only the skin vector is retained here).
+    pub fn skin_from(&mut self, ch: &Character, pose: &[Mat4], placement: Mat4) {
+        let before = self.skin.capacity();
+        ch.skin_matrices_into(pose, placement, &mut self.skin);
+        self.grew += u32::from(self.skin.capacity() > before);
+    }
+
+    /// Growth events since the last call (and reset).
+    pub fn take_grew(&mut self) -> u32 {
+        std::mem::take(&mut self.grew)
     }
 }
 
@@ -833,37 +921,33 @@ impl Stage {
     fn parse_glb(bytes: &[u8]) -> Result<Self> {
         let (doc, buffers, images) = import_glb(bytes)?;
         let get = |b: gltf::Buffer| Some(&buffers.get(b.index())?.0[..]);
-        let textures = images.iter().map(to_image).collect::<Result<Vec<_>>>()?;
+        let image_count = images.len();
+        let textures = images.into_iter().map(to_image).collect::<Result<Vec<_>>>()?;
         let see_through: Vec<bool> = textures.iter().map(translucent).collect();
         let mesh_data = |m: gltf::Mesh, xf: Mat4| -> Result<Vec<Mesh>> {
             let mut out = Vec::new();
             for prim in m.primitives() {
                 let r = prim.reader(get);
-                let pos: Vec<[f32; 3]> = r.read_positions().context("positions")?.collect();
-                let uv: Vec<[f32; 2]> = r.read_tex_coords(0).context("uv")?.into_f32().collect();
-                let col: Vec<[f32; 4]> = match r.read_colors(0) {
-                    Some(c) => c.into_rgba_f32().collect(),
-                    None => vec![[1.0; 4]; pos.len()],
-                };
-                if uv.len() < pos.len() || col.len() < pos.len() {
+                let pos = r.read_positions().context("positions")?;
+                let mut uv = r.read_tex_coords(0).context("uv")?.into_f32();
+                let mut col = r.read_colors(0).map(|c| c.into_rgba_f32());
+                let pos_len = pos.len();
+                if uv.len() < pos_len || col.as_ref().is_some_and(|c| c.len() < pos_len) {
                     bail!("a primitive's attributes disagree");
                 }
                 let texture = prim.material().pbr_metallic_roughness().base_color_texture().map_or(0, |t| t.texture().source().index());
                 // a floor's cells (TEXCOORD_1 the centre's x, z, TEXCOORD_2 the level and the count)
-                let cells: Vec<[f32; 4]> = match (r.read_tex_coords(1), r.read_tex_coords(2)) {
-                    (Some(c), Some(l)) => c
-                        .into_f32()
-                        .zip(l.into_f32())
-                        .map(|([x, z], [l, n])| {
-                            let c = xf.transform_point3(Vec3::new(x, 0.0, z));
-                            [c.x, c.z, l, n]
-                        })
-                        .collect(),
-                    _ => vec![[0.0; 4]; pos.len()],
+                let mut cells = match (r.read_tex_coords(1), r.read_tex_coords(2)) {
+                    (Some(c), Some(l)) => {
+                        let c = c.into_f32();
+                        let l = l.into_f32();
+                        if c.len().min(l.len()) < pos_len {
+                            bail!("a primitive's attributes disagree");
+                        }
+                        Some((c, l))
+                    }
+                    _ => None,
                 };
-                if cells.len() < pos.len() {
-                    bail!("a primitive's attributes disagree");
-                }
                 // Tekken Tag's arena: the normals of a material whose texture coordinates are made from them (extras `env`)
                 let extras = prim.material().extras().as_ref().and_then(|x| serde_json::from_str::<serde_json::Value>(x.get()).ok()).unwrap_or_default();
                 let env = extras["env"].as_f64().unwrap_or(0.0) as f32;
@@ -872,23 +956,62 @@ impl Stage {
                 // (a shade whose picture's alpha is the GS's, 128 = 1 (extras `gs_alpha`): the blend's As up to ~2,
                 // arena 4's sky glow)
                 let gs_alpha = if extras["gs_alpha"].as_f64().is_some_and(|f| f > 0.0) { 255.0 / 128.0 } else { 1.0 };
-                let normals: Vec<[f32; 4]> = match r.read_normals().filter(|_| env > 0.0) {
-                    Some(n) => n.map(|n| [n[0], n[1], n[2], w]).collect(),
-                    None => vec![[0.0, 0.0, 0.0, w]; pos.len()],
-                };
-                if normals.len() < pos.len() {
+                let mut normals = r.read_normals().filter(|_| env > 0.0);
+                if normals.as_ref().is_some_and(|n| n.len() < pos_len) {
                     bail!("a primitive's attributes disagree");
                 }
-                let vertices = pos
-                    .iter()
-                    .zip(&uv)
-                    .zip(&col)
-                    .zip(&cells)
-                    .zip(&normals)
-                    .map(|((((&p, &uv), &[r, g, b, a]), &cell), &normal)| Vertex { pos: xf.transform_point3(Vec3::from(p)).to_array(), uv, color: [r, g, b, a * gs_alpha], cell, normal })
-                    .collect();
+                let mut vertices = Vec::with_capacity(pos_len);
+                let mut color_alpha_below_one = false;
+                let (mut cells_all_zero, mut cells_any_positive) = (true, false);
+                for p in pos {
+                    let Some(uv) = uv.next() else {
+                        bail!("a primitive's attributes disagree");
+                    };
+                    let color = match col.as_mut() {
+                        Some(c) => match c.next() {
+                            Some(c) => c,
+                            None => bail!("a primitive's attributes disagree"),
+                        },
+                        None => [1.0; 4],
+                    };
+                    let cell = match cells.as_mut() {
+                        Some((x, level_count)) => {
+                            let Some([x, z]) = x.next() else {
+                                bail!("a primitive's attributes disagree");
+                            };
+                            let Some([level, count]) = level_count.next() else {
+                                bail!("a primitive's attributes disagree");
+                            };
+                            let center = xf.transform_point3(Vec3::new(x, 0.0, z));
+                            [center.x, center.z, level, count]
+                        }
+                        None => [0.0; 4],
+                    };
+                    let normal = match normals.as_mut() {
+                        Some(n) => match n.next() {
+                            Some([x, y, z]) => [x, y, z, w],
+                            None => bail!("a primitive's attributes disagree"),
+                        },
+                        None => [0.0, 0.0, 0.0, w],
+                    };
+                    let [red, green, blue, alpha] = color;
+                    color_alpha_below_one |= alpha < 1.0;
+                    cells_all_zero &= cell[3] == 0.0;
+                    cells_any_positive |= cell[3] > 0.0;
+                    vertices.push(Vertex { pos: xf.transform_point3(Vec3::from(p)).to_array(), uv, color: [red, green, blue, alpha * gs_alpha], cell, normal });
+                }
+                if let Some(colors) = col.as_mut() {
+                    color_alpha_below_one |= colors.any(|c| c[3] < 1.0);
+                }
+                if let Some((x, level_count)) = cells.as_mut() {
+                    while x.next().is_some() {
+                        let Some([_, count]) = level_count.next() else { break };
+                        cells_all_zero &= count == 0.0;
+                        cells_any_positive |= count > 0.0;
+                    }
+                }
                 let indices: Vec<u32> = r.read_indices().context("indices")?.into_u32().collect();
-                if indices.iter().any(|&i| i as usize >= pos.len()) {
+                if indices.iter().any(|&i| i as usize >= pos_len) {
                     bail!("an index past the vertices");
                 }
                 let motion = match prim.extras() {
@@ -902,7 +1025,7 @@ impl Stage {
                                 Some(Motion::Spin { pivot: xf.transform_point3(pivot), axis: xf.transform_vector3(axis), rate: rate as f32, period })
                             }
                             // (the frames are images of the glb)
-                            (.., Some(frames), Some(step)) if (1..=64).contains(&frames) && texture + frames as usize <= images.len() => {
+                            (.., Some(frames), Some(step)) if (1..=64).contains(&frames) && texture + frames as usize <= image_count => {
                                 Some(Motion::Frames { frames: frames as usize, step: (step as u32).max(1) })
                             }
                             _ => None,
@@ -916,14 +1039,14 @@ impl Stage {
                     Some("previous_frame") => 5,
                     // Tekken Tag's ordinary blend (ALPHA 0x44, unnamed) faded by its vertices' alpha: the hall's
                     // floor's dark edge, a mist
-                    None if prim.material().alpha_mode() == gltf::material::AlphaMode::Blend && col.iter().any(|c| c[3] < 1.0) => 3,
+                    None if prim.material().alpha_mode() == gltf::material::AlphaMode::Blend && color_alpha_below_one => 3,
                     // ... or by its picture's own: scenery mostly see-through (King's waterfall, Eddy's clouds) is
                     // blended, as the GS blends every 0x44 strip; a cut-out at half would leave its shape solid
                     // shortcut: the rest of the scenery is cut at half; upgrade: as the floor's cells below
-                    None if prim.material().alpha_mode() == gltf::material::AlphaMode::Blend && see_through.get(texture) == Some(&true) && cells.iter().all(|c| c[3] == 0.0) => 3,
+                    None if prim.material().alpha_mode() == gltf::material::AlphaMode::Blend && see_through.get(texture) == Some(&true) && cells_all_zero => 3,
                     // ... a floor cell's (Eddy's grass): its texels of full alpha drawn with their depth, the others
                     // blended over them (TEST 0x5180B: AFAIL FB_ONLY)
-                    None if prim.material().alpha_mode() == gltf::material::AlphaMode::Blend && cells.iter().any(|c| c[3] > 0.0) => 4,
+                    None if prim.material().alpha_mode() == gltf::material::AlphaMode::Blend && cells_any_positive => 4,
                     _ => 0,
                 };
                 out.push(Mesh { texture, vertices, indices, motion, blend });
@@ -950,10 +1073,10 @@ impl Stage {
             fog: None,
             channels: vec![],
             placements: vec![],
-            filtered: vec![false; images.len()],
-            tiled: vec![false; images.len()],
-            smooth: vec![false; images.len()],
-            clamped: vec![false; images.len()],
+            filtered: vec![false; image_count],
+            tiled: vec![false; image_count],
+            smooth: vec![false; image_count],
+            clamped: vec![false; image_count],
             sky_model: false,
             sky_cull: false,
             sky_floor_depth: false,
@@ -990,7 +1113,7 @@ impl Stage {
             st.sky_cull = v["drum_cull"] == true;
             st.sky_floor_depth = v["drum_depth"] == "floor";
             let sky = &v["sky"];
-            if let Some(image) = sky["image"].as_u64().map(|i| i as usize).filter(|&i| i < images.len()) {
+            if let Some(image) = sky["image"].as_u64().map(|i| i as usize).filter(|&i| i < image_count) {
                 let num = |k: &str| sky[k].as_f64().map(|x| x as f32);
                 let rgb = |k: &str| sky[k].as_array().filter(|a| a.len() == 3).map(|a| std::array::from_fn(|i| a[i].as_u64().unwrap_or(0).min(255) as u8));
                 st.sky_picture = Some(SkyPicture {
@@ -1261,7 +1384,20 @@ fn import_glb(bytes: &[u8]) -> Result<(gltf::Document, Vec<gltf::buffer::Data>, 
             }
         }
     }
-    Ok(gltf::import_slice(bytes)?)
+    // round 45 (Manus): reuse the validated preflight parse instead of import_slice
+    // reparsing the GLB and cloning its BIN chunk; custom checks above run first.
+    {
+        use gltf::json::validation::Validate;
+        let mut errors = Vec::new();
+        json.validate(json, gltf::json::Path::new, &mut |path, error| errors.push((path(), error)));
+        if !errors.is_empty() {
+            return Err(gltf::Error::Validation(errors).into());
+        }
+    }
+    let gltf::Gltf { document, blob } = raw;
+    let buffers = gltf::import_buffers(&document, None, blob)?;
+    let images = gltf::import_images(&document, None, &buffers)?;
+    Ok((document, buffers, images))
 }
 
 /// A glb's largest texture side (pixels: an arcade stage's sky is one full turn, up to 5120 wide), its images' pixels
@@ -1294,19 +1430,174 @@ fn translucent(t: &Image) -> bool {
     part * 2 > all
 }
 
-fn to_image(d: &gltf::image::Data) -> Result<Image> {
+/// Consumes the decoded image: RGBA8 pixels move into the engine image
+/// instead of being cloned (round 43, Manus load job); RGB8 expands as before.
+fn to_image(d: gltf::image::Data) -> Result<Image> {
     use gltf::image::Format;
+    let (width, height) = (d.width, d.height);
     let rgba = match d.format {
-        Format::R8G8B8A8 => d.pixels.clone(),
+        Format::R8G8B8A8 => d.pixels,
         Format::R8G8B8 => d.pixels.chunks(3).flat_map(|p| [p[0], p[1], p[2], 255]).collect(),
         f => bail!("unsupported texture format {f:?}"),
     };
-    Ok(Image { width: d.width, height: d.height, rgba })
+    Ok(Image { width, height, rgba })
 }
 
 #[cfg(test)]
 mod tests {
-    use super::channel_frame;
+    use super::{channel_frame, import_glb, to_image, Character, Clip, Image, Node, PoseScratch};
+    use glam::{Mat4, Quat, Vec3};
+    use std::collections::HashMap;
+
+    #[test]
+    fn import_glb_reuses_preflight_parse() {
+        // Manus round-45 differential test: 1x1 embedded PNG, both import routes must agree.
+        fn glb_with_bin(json: &str, bin: &[u8]) -> Vec<u8> {
+            let json_len = (json.len() + 3) & !3;
+            let bin_len = (bin.len() + 3) & !3;
+            let total = 12 + 8 + json_len + 8 + bin_len;
+            let mut bytes = Vec::with_capacity(total);
+            bytes.extend_from_slice(b"glTF");
+            bytes.extend_from_slice(&2u32.to_le_bytes());
+            bytes.extend_from_slice(&(total as u32).to_le_bytes());
+            bytes.extend_from_slice(&(json_len as u32).to_le_bytes());
+            bytes.extend_from_slice(b"JSON");
+            bytes.extend_from_slice(json.as_bytes());
+            bytes.resize(20 + json_len, b' ');
+            bytes.extend_from_slice(&(bin_len as u32).to_le_bytes());
+            bytes.extend_from_slice(b"BIN\0");
+            bytes.extend_from_slice(bin);
+            bytes.resize(total, 0);
+            bytes
+        }
+        let png: [u8; 68] = [
+            137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 1, 0, 0, 0, 1, 8, 6, 0, 0, 0, 31, 21, 196, 137, 0, 0, 0, 11, 73, 68, 65, 84, 120, 156, 99, 96, 0, 2, 0, 0, 5, 0, 1,
+            122, 94, 171, 63, 0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96, 130,
+        ];
+        let mut bin = vec![1, 2, 3, 4];
+        bin.extend_from_slice(&png);
+        let json = format!(
+            r#"{{"asset":{{"version":"2.0"}},"buffers":[{{"byteLength":{}}}],"bufferViews":[{{"buffer":0,"byteOffset":0,"byteLength":4}},{{"buffer":0,"byteOffset":4,"byteLength":{}}}],"images":[{{"bufferView":1,"mimeType":"image/png"}}],"textures":[{{"source":0}}]}}"#,
+            bin.len(),
+            png.len()
+        );
+        let bytes = glb_with_bin(&json, &bin);
+        let (document, buffers, images) = import_glb(&bytes).unwrap();
+        let (expected_document, expected_buffers, expected_images) = gltf::import_slice(&bytes).unwrap();
+        assert_eq!(serde_json::to_value(document.as_json()).unwrap(), serde_json::to_value(expected_document.as_json()).unwrap());
+        assert_eq!(buffers.len(), expected_buffers.len());
+        for (buffer, expected) in buffers.iter().zip(&expected_buffers) {
+            assert_eq!(buffer.0, expected.0);
+        }
+        assert_eq!(images.len(), expected_images.len());
+        for (image, expected) in images.iter().zip(&expected_images) {
+            assert_eq!(image.format, expected.format);
+            assert_eq!((image.width, image.height), (expected.width, expected.height));
+            assert_eq!(image.pixels, expected.pixels);
+        }
+    }
+
+    #[test]
+    fn to_image_moves_rgba8_and_expands_rgb8_exactly() {
+        use gltf::image::{Data, Format};
+        let rgba = to_image(Data { pixels: vec![1, 2, 3, 4, 5, 6, 7, 8], format: Format::R8G8B8A8, width: 2, height: 1 }).unwrap();
+        assert_eq!((rgba.width, rgba.height, rgba.rgba), (2, 1, vec![1, 2, 3, 4, 5, 6, 7, 8]));
+        let rgb = to_image(Data { pixels: vec![9, 8, 7, 6, 5, 4], format: Format::R8G8B8, width: 2, height: 1 }).unwrap();
+        assert_eq!((rgb.width, rgb.height, rgb.rgba), (2, 1, vec![9, 8, 7, 255, 6, 5, 4, 255]));
+        assert!(to_image(Data { pixels: vec![0], format: Format::R8, width: 1, height: 1 }).is_err());
+    }
+
+    /// Root + one child, one joint, one 2-frame clip with a root track
+    /// (round 35: the retained-scratch tests' character).
+    fn scratch_character() -> Character {
+        let node = |name: &str, parent: Option<usize>, t: Vec3| Node { name: name.into(), parent, translation: t, rotation: Quat::IDENTITY };
+        Character {
+            name: "scratch".into(),
+            nodes: vec![node("root", None, Vec3::new(1.0, 0.0, 0.0)), node("child", Some(0), Vec3::new(0.0, 2.0, 0.0))],
+            order: vec![0, 1],
+            joints: vec![1],
+            inverse_bind: vec![Mat4::IDENTITY],
+            vertices: vec![],
+            indices: vec![],
+            blend_from: 0,
+            layers: [0, 0],
+            texture: Image { width: 0, height: 0, rgba: vec![] },
+            filtered: false,
+            mark: None,
+            wings: None,
+            clips: vec![Clip {
+                name: "c".into(),
+                frames: 2,
+                rotations: vec![None, None],
+                translations: vec![Some(vec![Vec3::new(3.0, 0.0, 4.0), Vec3::new(5.0, 1.0, 6.0)]), None],
+                scales: vec![None, None],
+                angles: vec![],
+                channels: vec![],
+            }],
+            clip_index: HashMap::new(),
+            cloth: vec![],
+            follow: vec![],
+            blades: vec![],
+            slots: vec![],
+        }
+    }
+
+    fn same(a: &[Mat4], b: &[Mat4]) -> bool {
+        a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x.to_cols_array() == y.to_cols_array())
+    }
+
+    #[test]
+    fn pose_into_is_bit_identical_and_stops_growing() {
+        let ch = scratch_character();
+        let mut scratch = PoseScratch::default();
+        for lock in [false, true] {
+            for frame in [0, 1, 9] {
+                scratch.pose(&ch, 0, frame, lock);
+                assert!(same(&ch.pose(0, frame, lock), &scratch.pose), "lock {lock} frame {frame}");
+            }
+        }
+        // (capacity reached on the first fill; nothing since has grown)
+        let cap = scratch.pose.capacity();
+        scratch.pose(&ch, 0, 0, false);
+        assert_eq!(scratch.pose.capacity(), cap);
+        assert_eq!(scratch.take_grew(), 1, "only the first fill grew");
+        scratch.pose(&ch, 0, 1, true);
+        assert_eq!(scratch.take_grew(), 0);
+    }
+
+    #[test]
+    fn pose_from_into_and_skin_into_are_bit_identical() {
+        let ch = scratch_character();
+        let mut scratch = PoseScratch::default();
+        let mut out = Vec::new();
+        ch.pose_from_into(&ch, 0, 1, true, &mut out);
+        assert!(same(&ch.pose_from(&ch, 0, 1, true), &out));
+        scratch.pose(&ch, 0, 1, false);
+        let placement = Mat4::from_translation(Vec3::new(3.0, 0.0, 0.0));
+        let want = ch.skin_matrices(&scratch.pose.clone(), placement);
+        scratch.skin(&ch, placement);
+        assert!(same(&want, &scratch.skin));
+        // (skin() hands the pose back untouched)
+        assert!(same(&ch.pose(0, 1, false), &scratch.pose));
+        let mut from = PoseScratch::default();
+        from.skin_from(&ch, &scratch.pose, placement);
+        assert!(same(&want, &from.skin));
+    }
+
+    #[test]
+    fn scratch_leaves_no_stale_tail_on_shrink() {
+        let big = scratch_character();
+        let mut small = scratch_character();
+        small.nodes.truncate(1);
+        small.order = vec![0];
+        small.joints = vec![0];
+        let mut scratch = PoseScratch::default();
+        scratch.pose(&big, 0, 0, false);
+        assert_eq!(scratch.pose.len(), 2);
+        scratch.pose(&small, 0, 0, false);
+        assert_eq!(scratch.pose.len(), 1);
+        assert!(same(&small.pose(0, 0, false), &scratch.pose));
+    }
 
     #[test]
     fn a_texture_channel_loops_from_its_start() {

@@ -103,8 +103,10 @@ impl Hands {
     }
 
     /// One frame (fight block 0x370BB4, then 0x3634F0, then the move's ops, then the fingers drawn); `ops` this
-    /// frame's (op, argument) of the move.
-    pub fn step(&mut self, p: &Poses, cues: Cues<'_>, ops: impl Iterator<Item = (u32, u32)>) {
+    /// frame's (op, argument) of the move. Returns how many hands were settled (weight 0: their finger mix is
+    /// the identity, so it is skipped — round 38, DeepSeek springs/hands audit, verified Muse-direct: every
+    /// state advance above the finger loop still runs, only the identity mix and its renormalise are dropped).
+    pub fn step(&mut self, p: &Poses, cues: Cues<'_>, ops: impl Iterator<Item = (u32, u32)>) -> u64 {
         let e = &p.entry;
         // the load (0x363150): from the model's fingers, both eased to the character's kind (the rest poses it also
         // sets are never drawn: no weight)
@@ -155,10 +157,16 @@ impl Hands {
         }
         // the fingers: the rows of what they were and of the pose mixed, then squared up
         let mut now = turns;
+        let mut settled = 0;
         for h in 0..2 {
             let w = self.weight[h];
+            if w == 0.0 {
+                settled += 1;
+                continue;
+            }
+            let target = p.pose(self.pose[h])[h];
             for (k, q) in now[h].iter_mut().enumerate() {
-                let (a, b) = (Mat3::from_quat(*q), Mat3::from_quat(p.pose(self.pose[h])[h][k]));
+                let (a, b) = (Mat3::from_quat(*q), Mat3::from_quat(target[k]));
                 let m = a * (1.0 - w) + b * w;
                 let x = m.x_axis.normalize_or_zero();
                 let y = (m.y_axis - x * m.y_axis.dot(x)).normalize_or_zero();
@@ -166,6 +174,7 @@ impl Hands {
             }
         }
         self.turns = Some(now);
+        settled
     }
 
     /// Pose the fingers of `pose` (node world matrices) with these turns.
@@ -218,5 +227,26 @@ mod tests {
         h.step(&p, Cues { ko: true, ..Default::default() }, std::iter::empty());
         let w = 1.0f32 / 11.0;
         assert!((angle(&h) - (1.0 - (w * 1f32.sin()).atan2(1.0 - w + w * 1f32.cos()))).abs() < 1e-3, "{}", angle(&h));
+    }
+
+    /// Round 38: a settled hand (weight 0) keeps its turns bit-for-bit and reports settled; the op frame
+    /// itself (weight reset to 0 by `to`) also moves nothing.
+    #[test]
+    fn settled_hands_skip_the_identity_mix() {
+        let p = poses();
+        let mut h = Hands::default();
+        assert_eq!(h.step(&p, Cues::default(), std::iter::empty()), 0); // the load ease is already moving
+        let before = h.turns.unwrap();
+        assert_eq!(h.step(&p, Cues::default(), [(HAND_OPS + 1, 3)].into_iter()), 2);
+        assert_eq!(h.turns.unwrap(), before);
+        // easing frames are not settled, and the fist still arrives
+        for _ in 0..4 {
+            assert_eq!(h.step(&p, Cues::default(), std::iter::empty()), 0);
+        }
+        assert!((angle(&h) - 1.0).abs() < 1e-3);
+        // the frame after arrival resets weight to 0: settled again, turns unchanged
+        let arrived = h.turns.unwrap();
+        assert_eq!(h.step(&p, Cues::default(), std::iter::empty()), 2);
+        assert_eq!(h.turns.unwrap(), arrived);
     }
 }

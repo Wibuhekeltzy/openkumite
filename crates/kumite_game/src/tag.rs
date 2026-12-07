@@ -12,9 +12,10 @@ use kumite_sim::ai::{Ai, AiData, AiRng, Sight};
 use kumite_sim::camera::{CameraData, FightCamera, Sample, View};
 use kumite_sim::input::Pad;
 use kumite_sim::melee::{Melee, MeleeState};
-use kumite_sim::{Animations, BodyVolumes, GameData};
+use kumite_sim::{Animations, BodyVolumes};
 
 use crate::bout::{Announcement, CALL_FIRST, CALL_OTHER};
+use crate::probe;
 use crate::{face, hands, head, project_side, shown_pose, step_hands_face, tagface, turn_head, volumes, Actor, Body, FighterAnims, Snapshot, UNITS};
 
 /// The winners' poses last at most this long (frames).
@@ -90,9 +91,26 @@ pub struct TagGame {
 
 impl TagGame {
     pub fn load(assets: &Assets, slots: [Slot; 4], teams: Vec<usize>, ai_data: Arc<AiData>, rounds_to_win: u32) -> Result<Self> {
+        Self::load_with(assets, slots, teams, ai_data, rounds_to_win, [None, None, None, None])
+    }
+
+    /// Load a Tag Brawl, reusing fighters already parsed on a worker (round 24, Design 2):
+    /// a `Some(actor)` entry is used as-is, a `None` entry loads synchronously via
+    /// `Actor::load`, as `load` does. The caller drains the Preloader first and passes
+    /// `None` for fighters that are not ready yet.
+    pub fn load_with(assets: &Assets, slots: [Slot; 4], teams: Vec<usize>, ai_data: Arc<AiData>, rounds_to_win: u32, preloaded: [Option<Actor>; 4]) -> Result<Self> {
         let gd = assets.root.join("gamedata");
-        let data = Arc::new(GameData::load(&gd)?);
-        let actors: Vec<Actor> = slots.iter().map(|s| Actor::load(assets, s.record)).collect::<Result<_>>()?;
+        let gamedata_start = web_time::Instant::now();
+        let data = crate::cached_game_data(&gd)?;
+        let gamedata_elapsed = gamedata_start.elapsed();
+        let actors: Vec<Actor> = slots
+            .iter()
+            .enumerate()
+            .map(|(i, s)| match &preloaded[i] {
+                Some(actor) => Ok(actor.clone()),
+                None => Actor::load(assets, s.record),
+            })
+            .collect::<Result<_>>()?;
         let sets: [Arc<kumite_sim::data::Moveset>; 4] = std::array::from_fn(|i| actors[i].moveset.clone());
         let camera_data = Arc::new(CameraData::load(&gd.join("camera.json"))?);
         let ai_rng = ai_data.rng(0x2545_F491, 0);
@@ -128,6 +146,7 @@ impl TagGame {
             playback: None,
         };
         g.next_round();
+        log::info!("tag load_with gamedata: {gamedata_elapsed:?}");
         Ok(g)
     }
 
@@ -299,12 +318,22 @@ impl TagGame {
     }
 
     fn pose_animated(&self, i: usize) -> (Vec<Mat4>, Mat4) {
+        let _t = probe::span(probe::Phase::PoseAnimated);
+        probe::count(probe::Count::TagPoseAnimated, 1);
         shown_pose(&self.bodies[i], &self.bodies[self.melee.facing(i)], &self.snapshot(i))
     }
 
     /// Node world matrices (metres) and placement of actor `i`, the head turned when it follows.
     pub fn pose(&self, i: usize) -> (Vec<Mat4>, Mat4) {
-        let (mut pose, place) = self.pose_animated(i);
+        probe::count(probe::Count::TagPoseFull, 1);
+        let (pose, place) = self.pose_animated(i);
+        (self.layer_pose(i, pose), place)
+    }
+
+    /// The layers over an animated pose, moved verbatim out of `pose`
+    /// (round 31), as `Game::layer_pose`.
+    fn layer_pose(&self, i: usize, mut pose: Vec<Mat4>) -> Vec<Mat4> {
+        let _t = probe::span(probe::Phase::PoseLayers);
         let b = &self.bodies[i];
         if !b.bones.is_empty() && head::TagLook::fits(|n| b.character.nodes.get(n)?.parent) {
             head::split_neck(&b.character.nodes, &mut pose);
@@ -324,7 +353,7 @@ impl TagGame {
                 head::set_local(&b.character.nodes, &mut pose, n, rot);
             }
         }
-        (pose, place)
+        pose
     }
 
     pub fn spheres(&self) -> Vec<BodyVolumes> {
@@ -394,6 +423,8 @@ impl TagGame {
     }
 
     pub fn step(&mut self, pads: [Pad; 4]) {
+        probe::step_begin();
+        let _total = probe::span(probe::Phase::TagStep);
         let pads = self.taped(pads);
         self.events.clear();
         self.phase_frame += 1;
@@ -500,14 +531,27 @@ impl TagGame {
 
     /// The simulation, faces, heads and camera for one frame.
     fn sim(&mut self, pads: [Pad; 4]) {
-        let spheres = self.spheres();
+        let spheres = {
+            let _s = probe::span(probe::Phase::Spheres);
+            self.spheres()
+        };
         let facing: Vec<usize> = (0..4).map(|i| self.melee.facing(i)).collect();
         let bodies = &self.bodies;
         let anims: Vec<FighterAnims> = (0..4).map(|i| FighterAnims { own: &bodies[i], other: &bodies[facing[i]], springs: &[], flap: crate::Flap::default() }).collect();
         let anims: Vec<&dyn Animations> = anims.iter().map(|a| a as &dyn Animations).collect();
-        self.melee.step(&pads, &spheres.iter().collect::<Vec<_>>(), &anims);
-        self.step_faces();
-        self.step_heads();
+        {
+            let _s = probe::span(probe::Phase::Sim);
+            self.melee.step(&pads, &spheres.iter().collect::<Vec<_>>(), &anims);
+        }
+        {
+            let _s = probe::span(probe::Phase::Faces);
+            self.step_faces();
+        }
+        {
+            let _s = probe::span(probe::Phase::Heads);
+            self.step_heads();
+        }
+        let _s = probe::span(probe::Phase::Camera);
         self.step_camera();
     }
 
@@ -515,18 +559,30 @@ impl TagGame {
     /// fights (picked first), the CPU's memory of the last one let go.
     fn input(&mut self, pads: [Pad; 4]) -> [Pad; 4] {
         let mut out = pads;
-        let chest: Vec<f32> = (0..4).map(|i| self.chest(i)).collect();
+        let chest: Vec<f32> = {
+            let _s = probe::span(probe::Phase::Chest);
+            (0..4).map(|i| self.chest(i)).collect()
+        };
         let changed = self.melee.retarget_now();
         let m = &self.melee;
         for (i, pad) in out.iter_mut().enumerate() {
             let Some(ai) = self.cpu[i].as_mut() else { continue };
             let o = m.facing(i);
             let s = Sight { gd: &m.fight.data, me: &m.actors[i], op: &m.actors[o], facing_right: m.facing_right(i), opp_chest: chest[o], ball: None, force: None, melee: true, partner: None };
-            ai.prepare(&self.ai_data, &mut self.ai_rng, &s);
-            if changed.contains(&i) {
-                ai.retarget(&self.ai_data, &s);
+            {
+                let _s = probe::span(probe::Phase::AiPrepare);
+                ai.prepare(&self.ai_data, &mut self.ai_rng, &s);
+                if changed.contains(&i) {
+                    ai.retarget(&self.ai_data, &s);
+                }
             }
-            *pad = if m.actors[i].health > 0 { ai.think(&self.ai_data, &mut self.ai_rng, &s) } else { Pad::default() };
+            *pad = if m.actors[i].health > 0 {
+                let _s = probe::span(probe::Phase::AiThink);
+                ai.think(&self.ai_data, &mut self.ai_rng, &s)
+            } else {
+                probe::count(probe::Count::AiDeadSkips, 1);
+                Pad::default()
+            };
         }
         out
     }

@@ -31,11 +31,18 @@ pub enum Control {
     Target,
     Select,
     Start,
+    /// The diagnostic log's button (round 22, Job 0): below SELECT at the
+    /// top left. Not a game button — a tap opens the log menu. It is a
+    /// control so the player can move it in the editor like the others.
+    Log,
 }
 
 impl Control {
     /// Drawn last to first, hit first to last: the small ones over the large ones.
-    const ALL: [Control; 12] = [
+    const ALL: [Control; 13] = [
+        // (LOG first: hit first, drawn last — it sits over nothing else,
+        // and a tap on it must not fall through to the D-pad behind it)
+        Control::Log,
         Control::Select,
         Control::Start,
         Control::Triangle,
@@ -64,12 +71,14 @@ impl Control {
             Control::Target => &[R3],
             Control::Select => &[Select],
             Control::Start => &[Start],
+            // (LOG: no game button — a tap opens the log menu, not a PadButton)
+            Control::Log => &[],
             Control::Dpad | Control::Stick => &[],
         }
     }
 
     fn round(self) -> bool {
-        !matches!(self, Control::Select | Control::Start | Control::Stick)
+        !matches!(self, Control::Select | Control::Start | Control::Log | Control::Stick)
     }
 
     pub fn name(self) -> &'static str {
@@ -87,6 +96,7 @@ impl Control {
             Control::Target => "TARGET",
             Control::Select => "SELECT",
             Control::Start => "START",
+            Control::Log => "LOG",
         }
     }
 }
@@ -202,6 +212,8 @@ fn default_place(c: Control, cw: f32, ch: f32) -> (f32, f32, f32, f32) {
         Control::Target => face(-1.15, 1.15, r * 0.72),
         Control::Select => (46.0, 22.0, 36.0, 14.0),
         Control::Start => (cw - 46.0, 22.0, 36.0, 14.0),
+        // (below SELECT: SELECT spans y 8..36, LOG spans y 38..66, a 2 dp gap)
+        Control::Log => (46.0, 52.0, 36.0, 14.0),
         Control::Dpad => (12.0 + gap * 1.6, cy, gap * 1.4, gap * 1.4),
         Control::Stick => (cw * 0.225, ch / 2.0, cw * 0.225, ch / 2.0),
     }
@@ -224,8 +236,8 @@ pub fn layout(w: f32, h: f32, dp: f32, settings: &Settings, tag: bool, target: b
         .filter(|&&c| c != if settings.stick { Control::Dpad } else { Control::Stick } && (tag || c != Control::Tag) && (target || c != Control::Target))
         .map(|&c| {
             let (x, y, hw, hh) = default_place(c, cw, ch);
-            // (the global size: the buttons and the D-pad)
-            let global = if matches!(c, Control::Stick | Control::Select | Control::Start) { 1.0 } else { settings.size };
+            // (the global size: the buttons and the D-pad; SELECT, START and LOG stay put)
+            let global = if matches!(c, Control::Stick | Control::Select | Control::Start | Control::Log) { 1.0 } else { settings.size };
             let p = settings.placed(c);
             let k = global * p.map_or(1.0, |p| p.size);
             let (hw, hh) = (hw * dp * k, hh * dp * k);
@@ -345,11 +357,14 @@ pub struct TouchPad {
     pub tag: bool,
     pub target: bool,
     pub edit: Option<Edit>,
+    /// A tap on the LOG button since the app last asked (round 22, Job 0):
+    /// no finger, no game button — the app reads it with `take_log_tap`.
+    log_tapped: bool,
 }
 
 impl Default for TouchPad {
     fn default() -> Self {
-        Self { fingers: BTreeMap::new(), settings: Settings::default(), shown: true, tag: false, target: false, edit: None }
+        Self { fingers: BTreeMap::new(), settings: Settings::default(), shown: true, tag: false, target: false, edit: None, log_tapped: false }
     }
 }
 
@@ -384,7 +399,14 @@ impl TouchPad {
         match phase {
             TouchPhase::Started => {
                 self.shown = true;
-                let f = match l.at(x, y) {
+                let at = l.at(x, y);
+                // (the LOG button: no game button and no finger — a tap only
+                // sets the flag the app reads; round 22, Job 0)
+                if matches!(at, Some(i) if i.control == Control::Log) {
+                    self.log_tapped = true;
+                    return true;
+                }
+                let f = match at {
                     Some(i) if matches!(i.control, Control::Select | Control::Start) => Finger::Sys(i.control.buttons()[0]),
                     Some(i) if i.control == Control::Dpad => Finger::Dpad { x, y },
                     Some(i) if i.control == Control::Stick => Finger::Stick { x0: x, y0: y, x, y },
@@ -407,6 +429,11 @@ impl TouchPad {
             },
             TouchPhase::Ended | TouchPhase::Cancelled => self.fingers.remove(&id).is_some(),
         }
+    }
+
+    /// Whether the LOG button was tapped since the last ask, cleared by asking.
+    pub fn take_log_tap(&mut self) -> bool {
+        std::mem::take(&mut self.log_tapped)
     }
 
     /// Every finger off.
@@ -482,6 +509,13 @@ impl TouchPad {
                     let rect = egui::Rect::from_center_size(c, egui::vec2(i.hw * 2.0 / dp, i.hh * 2.0 / dp));
                     let b = i.control.buttons()[0];
                     p.rect(rect, 14.0, if held.contains(&b) { white(115) } else { Color32::from_black_alpha(115).gamma_multiply(a) }, Stroke::new(1.0, white(102)), egui::StrokeKind::Inside);
+                    p.text(rect.center(), egui::Align2::CENTER_CENTER, i.control.name(), egui::FontId::proportional(12.0), white(221));
+                }
+                // (LOG: the same small rounded rect as SELECT/START, no held
+                // state — it holds no game button; round 22, Job 0)
+                Control::Log => {
+                    let rect = egui::Rect::from_center_size(c, egui::vec2(i.hw * 2.0 / dp, i.hh * 2.0 / dp));
+                    p.rect(rect, 14.0, Color32::from_black_alpha(115).gamma_multiply(a), Stroke::new(1.0, white(102)), egui::StrokeKind::Inside);
                     p.text(rect.center(), egui::Align2::CENTER_CENTER, i.control.name(), egui::FontId::proportional(12.0), white(221));
                 }
                 face => {
@@ -680,6 +714,27 @@ mod tests {
         assert!(pad.touch(4, TouchPhase::Started, 300.0, 700.0, w, h, dp));
         pad.touch(4, TouchPhase::Moved, 400.0, 600.0, w, h, dp);
         assert_eq!(pad.held(w, h, dp), [Up, Right]);
+    }
+
+    #[test]
+    fn the_log_button_taps_without_pressing_a_game_button() {
+        // (round 22, Job 0: the LOG button below SELECT opens the log menu)
+        let (w, h, dp) = (2400.0, 1080.0, 2.625);
+        let mut pad = TouchPad::default();
+        let l = layout(w, h, dp, &pad.settings, false, false);
+        let (log, select) = (*l.item(Control::Log).unwrap(), *l.item(Control::Select).unwrap());
+        // (below SELECT, same size, not overlapping it)
+        assert_eq!((log.x, log.hw, log.hh), (select.x, select.hw, select.hh));
+        assert!(log.y > select.y + select.hh + log.hh);
+        // (a tap on LOG is the pad's, sets the flag, and holds no button)
+        assert!(pad.touch(1, TouchPhase::Started, log.x, log.y, w, h, dp));
+        assert!(pad.take_log_tap(), "the LOG tap sets the flag");
+        assert!(!pad.take_log_tap(), "asking clears it");
+        assert_eq!(pad.held(w, h, dp), Vec::<PadButton>::new());
+        // (SELECT still works as a game button, and does not set the flag)
+        pad.touch(2, TouchPhase::Started, select.x, select.y, w, h, dp);
+        assert!(!pad.take_log_tap());
+        assert_eq!(pad.held(w, h, dp), [PadButton::Select]);
     }
 
     #[test]

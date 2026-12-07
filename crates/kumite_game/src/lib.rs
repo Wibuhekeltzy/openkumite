@@ -7,7 +7,8 @@ use kumite_assets::{Assets, Character};
 use kumite_sim::data::{Moveset, MovesetIndex};
 use kumite_sim::detmath::DetMath;
 use kumite_sim::input::Pad;
-use std::sync::Arc;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock};
 pub mod arena_motion;
 pub mod bout;
 pub mod bowl;
@@ -19,6 +20,7 @@ pub mod floor;
 pub mod force;
 pub mod hands;
 pub mod head;
+pub mod probe;
 pub mod rumble;
 pub mod scene;
 pub mod sound;
@@ -30,7 +32,7 @@ pub mod weather;
 
 use kumite_sim::camera::{CameraData, EndCam, FightCamera, Sample, Shot, Subject, View};
 use kumite_sim::{Animations, BodyVolumes, Fight, GameData, Sphere, Turns};
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 
 /// Converted glTF space is metres; the simulation works in game units (≈ mm).
 pub const UNITS: f32 = 1000.0;
@@ -629,14 +631,24 @@ pub struct Actor {
 
 impl Actor {
     pub fn load(assets: &Assets, record: usize) -> Result<Self> {
+        // (round 25: timing the shared re-reads against the body, to decide LoadShared —
+        // whether parsing rules/index/moves/roster once per session is worth building.
+        // Four jobs repeat them four times, where the old Game::load did them once for
+        // two models. The device log's load-fighters line times the whole load; these
+        // lines split it. `web_time` because std::time::Instant panics on wasm.)
+        let start = web_time::Instant::now();
         let gd = assets.root.join("gamedata");
         let rules: serde_json::Value = kumite_sim::data::load(&gd.join("rules.json"))?;
         let index: MovesetIndex = kumite_sim::data::load(&gd.join("movesets/index.json"))?;
         // (Tekken Tag: the whole move table is the common set)
         let common = kumite_sim::data::move_count(&gd.join(if rules["dialect"] == "ttt" { "moves.json" } else { "movesets/common.json" }))?;
+        let shared = start.elapsed();
         let (body, moveset) = load_body(assets, record, &rules, &index, common)?;
+        let body_elapsed = start.elapsed() - shared;
         let roster: serde_json::Value = kumite_sim::data::load(&gd.join("roster.json")).unwrap_or_default();
+        let roster_elapsed = start.elapsed() - shared - body_elapsed;
         let character = roster["selections"]["entries"].as_array().into_iter().flatten().find(|e| e["model_record"].as_u64() == Some(record as u64)).and_then(|e| e["character"].as_i64());
+        log::info!("Actor::load record {record}: shared reads {shared:?}, body {body_elapsed:?}, roster {roster_elapsed:?}");
         Ok(Self { body: Arc::new(body), moveset, character })
     }
 }
@@ -928,20 +940,75 @@ pub struct BallSetup {
     pub rounds: u32,
 }
 
+/// The session cache of parsed game data, by gamedata path (round 29): parsing it costs
+/// ~1.4 s, and it never changes during a fight, so every fight load after the first reuses
+/// the same `Arc` instead of re-parsing the pack.
+static GAME_DATA_CACHE: OnceLock<Mutex<HashMap<PathBuf, Arc<GameData>>>> = OnceLock::new();
+
+/// The cached value for `key`, loading and caching it on a miss. A failed load is not
+/// inserted, so a later call retries it. The mutex is held across the load: that serializes
+/// concurrent first loads briefly, which is acceptable (the first load only), and a failed
+/// load does not poison the cache.
+fn cached_value<T, F: FnOnce() -> Result<T>>(cache: &Mutex<HashMap<PathBuf, Arc<T>>>, key: PathBuf, load: F) -> Result<Arc<T>> {
+    let mut cache = cache.lock().map_err(|_| anyhow::anyhow!("GameData cache mutex poisoned"))?;
+    if let Some(value) = cache.get(&key) {
+        return Ok(Arc::clone(value));
+    }
+    let value = Arc::new(load()?);
+    cache.insert(key, Arc::clone(&value));
+    Ok(value)
+}
+
+/// The game data at `gamedata`, parsed once per session and shared by every later fight
+/// load. The key is the path as supplied, not canonicalized (the app root is fixed and
+/// always constructed the same way; a different spelling is a separate entry), and edits
+/// to the pack on disk mid-session are intentionally not observed.
+pub(crate) fn cached_game_data(gamedata: &Path) -> Result<Arc<GameData>> {
+    let cache = GAME_DATA_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    cached_value(cache, gamedata.to_path_buf(), || GameData::load(gamedata))
+}
+
 impl Game {
     pub fn load(assets: &Assets, models: [usize; 2]) -> Result<Self> {
+        Self::load_with(assets, models, [None, None])
+    }
+
+    /// Load a fight, reusing fighters already parsed on a worker (round 24, Design 2):
+    /// a `Some(actor)` entry's body + moveset are used as-is — the same `load_body` work,
+    /// done before the loading screen instead of during it — and a `None` entry loads
+    /// synchronously, as `load` does. The caller drains the Preloader first and passes
+    /// `None` for fighters that are not ready yet, so the main thread never blocks on a
+    /// receive. (The cache key is the model record alone: `Actor::load` depends on
+    /// nothing else — costume, side and moveset variant are all fixed by the record.)
+    pub fn load_with(assets: &Assets, models: [usize; 2], preloaded: [Option<Actor>; 2]) -> Result<Self> {
+        // (round 28: split the unexplained ~1.5 s load-fighters — the drain fix left zero
+        // re-parses, so the time is in the shared reads / GameData / camera+roster+rounds /
+        // Fight+face-data / copier-mimic work below, none of it logged. One info line per
+        // load, `web_time` because std::time::Instant panics on wasm; the marks are a few
+        // clock reads, inert when nobody reads the log.)
+        let load_start = web_time::Instant::now();
         let gd = assets.root.join("gamedata");
         let rules: serde_json::Value = kumite_sim::data::load(&gd.join("rules.json"))?;
         let index: MovesetIndex = kumite_sim::data::load(&gd.join("movesets/index.json"))?;
-        let data = Arc::new(GameData::load(&gd)?);
+        let shared_elapsed = load_start.elapsed();
+        let data = cached_game_data(&gd)?;
+        let gamedata_elapsed = load_start.elapsed() - shared_elapsed;
         let mut movesets = Vec::new();
         let mut bodies = Vec::new();
-        for record in models {
-            let (body, moveset) = load_body(assets, record, &rules, &index, data.common.moves.len())?;
+        for (i, record) in models.iter().enumerate() {
+            let (body, moveset) = match &preloaded[i] {
+                Some(actor) => (Arc::clone(&actor.body), Arc::clone(&actor.moveset)),
+                None => {
+                    let (body, moveset) = load_body(assets, *record, &rules, &index, data.common.moves.len())?;
+                    (Arc::new(body), moveset)
+                }
+            };
             movesets.push(moveset);
             bodies.push(body);
         }
-        let [b0, b1]: [Body; 2] = bodies.try_into().map_err(|_| anyhow::anyhow!("two fighters"))?;
+        let bodies_elapsed = load_start.elapsed() - shared_elapsed - gamedata_elapsed;
+        let cached = [preloaded[0].is_some(), preloaded[1].is_some()];
+        let [b0, b1]: [Arc<Body>; 2] = bodies.try_into().map_err(|_| anyhow::anyhow!("two fighters"))?;
         let camera = gd.join("camera.json");
         let camera_data = Arc::new(if kumite_fs::exists(&camera) { CameraData::load(&camera)? } else { CameraData::provisional()? });
         let roster: serde_json::Value = kumite_sim::data::load(&gd.join("roster.json")).unwrap_or_default();
@@ -949,9 +1016,11 @@ impl Game {
         let characters = [character(models[0]), character(models[1])];
         let rounds = gd.join("rounds.json");
         let rounds = if kumite_fs::exists(&rounds) { Some(bout::RoundRules::load(&rounds)?) } else { None };
+        let setup_elapsed = load_start.elapsed() - shared_elapsed - gamedata_elapsed - bodies_elapsed;
+        let face_data = Arc::new(face::FaceData::load(&assets.root.join("gamedata")));
         let mut game = Self {
             fight: Fight::new(data.clone(), movesets[0].clone(), movesets[1].clone()),
-            bodies: [Arc::new(b0), Arc::new(b1)],
+            bodies: [b0, b1],
             camera: FightCamera::new(camera_data, false, 0, true),
             camera_mode: CameraMode::Fight,
             intro: None,
@@ -994,7 +1063,7 @@ impl Game {
             ko_collapse: true,
             guard_damage: false,
             tag_carry: [None; 2],
-            face_data: Arc::new(face::FaceData::load(&assets.root.join("gamedata"))),
+            face_data,
             face_rand: 1,
             copiers: [None, None],
             mimics: [None, None],
@@ -1006,6 +1075,7 @@ impl Game {
             posing_partner: None,
             costume_of: roster["selections"]["entries"].as_array().into_iter().flatten().filter_map(|e| Some((e["model_record"].as_u64()? as usize, e["costume"].as_i64()?))).collect(),
         };
+        let fight_elapsed = load_start.elapsed() - shared_elapsed - gamedata_elapsed - bodies_elapsed - setup_elapsed;
         for (f, c) in game.fight.fighters.iter_mut().zip(characters) {
             f.character = c;
         }
@@ -1020,6 +1090,11 @@ impl Game {
             }
         }
         game.step_camera();
+        let rest_elapsed = load_start.elapsed() - shared_elapsed - gamedata_elapsed - bodies_elapsed - setup_elapsed - fight_elapsed;
+        log::info!(
+            "load_with models {models:?} cached {cached:?}: shared {shared_elapsed:?}, gamedata {gamedata_elapsed:?}, bodies {bodies_elapsed:?}, camera/roster/rounds {setup_elapsed:?}, fight+face {fight_elapsed:?}, copier/mimic/camera {rest_elapsed:?}, total {:?}",
+            load_start.elapsed()
+        );
         Ok(game)
     }
 
@@ -1470,6 +1545,7 @@ impl Game {
             let side = screen_side(body, &pose, place, &self.camera.view).unwrap_or(f.side);
             Some(Sample { x: f.root().x.round() as i64, y: -(chest.y.round() as i64) - 290, z: -(f.root().z.round() as i64), side: side as i64 })
         };
+        let mut throw = None;
         std::array::from_fn(|i| {
             if let Some(s) = (self.fight.ball_doubles() && !stand(i) && stand(3 - i)).then(|| partner(3 - i)).flatten() {
                 return s;
@@ -1479,7 +1555,7 @@ impl Game {
             let f = &self.fight.fighters[i];
             // Tekken 3's: the root in a throw (either's +0x74) or on a move with flags bit 29, else the place (+0x0);
             // Tekken Tag's sampler picks its own
-            let throw = self.fight.fighters.iter().take(2).any(|f| f.chain != 0);
+            let throw = cached_or_init(&mut throw, || self.fight.fighters.iter().take(2).any(|f| f.chain != 0));
             let root = if self.camera.data().director.is_some() || throw || f.current_move(&self.fight.data).flags24.raw & 1 << 29 != 0 { f.root() } else { f.position };
             Sample { x: root.x.round() as i64, y: -(chest.y.round() as i64) - 290, z: -(root.z.round() as i64), side: f.side as i64 }
         })
@@ -1647,12 +1723,20 @@ impl Game {
     /// A step's fight frame and, in Tekken Tag, its sounds (0x375B60): where the PS2 runs the CPUs' input for the next
     /// frame (0x36C4C0), before the task runner; [`Game::step_after`] the rest.
     pub fn step_fight(&mut self, pads: [Pad; 2]) {
+        // (round 31: the game-step probe, off by default; spans read no clock
+        // when off. `step_begin` here, not in `step`, because the bout calls
+        // `step_fight`/`step_after` separately for Tekken Tag's ordering.)
+        probe::step_begin();
+        let _total = probe::span(probe::Phase::StepFight);
         let intro = self.camera.in_intro();
         let (pads, clock) = if intro { ([Pad::default(); 2], self.fight.clock) } else { (pads, 0) };
         if self.fight.coop.is_some() && self.fight.partner.is_some() {
             self.step_coop(pads);
         } else {
-            let spheres = self.spheres();
+            let spheres = {
+                let _s = probe::span(probe::Phase::Spheres);
+                self.spheres()
+            };
             let [b0, b1] = &self.bodies;
             let (a0, a1) = (FighterAnims { own: b0, other: b1, springs: &self.springs[0], flap: self.flaps[0] }, FighterAnims { own: b1, other: b0, springs: &self.springs[1], flap: self.flaps[1] });
             // Force's other soldier
@@ -1665,14 +1749,21 @@ impl Game {
             let active = self.fight.teams.as_ref().map(|t| [t[0].active, t[1].active]);
             // (Unknown's draw reads the CPUs' generator, the bout's: [`crate::bout::Bout`] lends it to the camera)
             self.fight.objects.lcg = self.camera.rng.lcg;
-            self.fight.step_with(pads, &spheres, [&a0 as &dyn Animations, &a1 as &dyn Animations], extra);
+            {
+                let _s = probe::span(probe::Phase::Sim);
+                self.fight.step_with(pads, &spheres, [&a0 as &dyn Animations, &a1 as &dyn Animations], extra);
+            }
             self.camera.rng.lcg = self.fight.objects.lcg;
-            for i in 0..2 {
-                self.follow_mimic(i);
+            {
+                let _s = probe::span(probe::Phase::Follow);
+                for i in 0..2 {
+                    self.follow_mimic(i);
+                }
             }
             // a tag swap: the bodies follow; the replay ring holds the other body's clips, so it starts again
             let now = self.fight.teams.as_ref().map(|t| [t[0].active, t[1].active]);
             for i in (0..2).filter(|&i| active.zip(now).is_some_and(|(a, b)| a[i] != b[i])) {
+                probe::tag_trade();
                 self.tag_trade(i);
                 self.recorded.clear();
             }
@@ -1683,9 +1774,18 @@ impl Game {
         // (Tekken Tag: the blinks (0x362C28) draw before the fight frame's sounds (0x375B60), and those before the CPUs'
         // input and the task runner (0x346608): one rand(), PCSX2's order in a CPU fight)
         if self.fight.data.tag_moves {
-            self.step_hands();
-            self.spawn_dust();
-            self.step_sound();
+            {
+                let _s = probe::span(probe::Phase::Hands);
+                self.step_hands();
+            }
+            {
+                let _s = probe::span(probe::Phase::Dust);
+                self.spawn_dust();
+            }
+            {
+                let _s = probe::span(probe::Phase::Sound);
+                self.step_sound();
+            }
         }
     }
 
@@ -1697,22 +1797,41 @@ impl Game {
         for landing in [true, false] {
             for i in [0, 1, 3] {
                 let Some(f) = self.fight.actor(i) else { continue };
+                // (round 40, DeepSeek objects/vfx audit: no matching effect, no
+                // collect allocation and no bone pose — the common step)
+                let any = f.effects.iter().any(|e| match *e {
+                    kumite_sim::MoveEffect::LandingImpact => landing,
+                    kumite_sim::MoveEffect::GroundImpact => !landing,
+                    kumite_sim::MoveEffect::AtBone { op: 0xA, .. } => !landing,
+                    _ => false,
+                });
+                if !any {
+                    continue;
+                }
                 let root = f.root();
-                let bone = |slot: u32| {
-                    let node = self.body_of(i)?.character.nodes.iter().position(|n| BONE_SLOTS.get(slot as usize) == Some(&n.name.as_str()))?;
-                    let (pose, place) = self.pose_actor(i)?;
-                    Some(place.transform_point3(pose.get(node)?.w_axis.truncate()) * UNITS)
-                };
-                let at: Vec<(Vec3, bool)> = f
-                    .effects
-                    .iter()
-                    .filter_map(|e| match *e {
-                        kumite_sim::MoveEffect::LandingImpact if landing => Some((Vec3::new(root.x, 0.0, root.z), false)),
-                        kumite_sim::MoveEffect::GroundImpact if !landing => Some((Vec3::new(root.x, 0.0, root.z), false)),
-                        kumite_sim::MoveEffect::AtBone { op: 0xA, slot } if !landing => bone(slot).map(|p| (p, p.y > 500.0)),
-                        _ => None,
-                    })
-                    .collect();
+                // (round 44, DeepSeek dust hoist: pose_actor at most once per actor per pass, lazily inside the
+                // AtBone arm so the landing pass never poses; node lookup per slot, `at` order/content and
+                // tag_dust order/RNG unchanged. A failed pose retries on the next AtBone, as before.)
+                let mut pose_cache: Option<(Vec<Mat4>, Mat4)> = None;
+                let mut at: Vec<(Vec3, bool)> = Vec::with_capacity(f.effects.len());
+                for e in f.effects.iter() {
+                    match *e {
+                        kumite_sim::MoveEffect::LandingImpact if landing => at.push((Vec3::new(root.x, 0.0, root.z), false)),
+                        kumite_sim::MoveEffect::GroundImpact if !landing => at.push((Vec3::new(root.x, 0.0, root.z), false)),
+                        kumite_sim::MoveEffect::AtBone { op: 0xA, slot } if !landing => {
+                            let Some(body) = self.body_of(i) else { continue };
+                            let Some(node) = body.character.nodes.iter().position(|n| BONE_SLOTS.get(slot as usize) == Some(&n.name.as_str())) else { continue };
+                            if pose_cache.is_none() {
+                                pose_cache = self.pose_actor(i);
+                            }
+                            let Some((mats, place)) = &pose_cache else { continue };
+                            let Some(m) = mats.get(node) else { continue };
+                            let p = place.transform_point3(m.w_axis.truncate()) * UNITS;
+                            at.push((p, p.y > 500.0));
+                        }
+                        _ => {}
+                    }
+                }
                 for (p, high) in at {
                     self.fight.objects.tag_dust(i, p, if high { 3 } else { count }, &paths, high);
                 }
@@ -1722,22 +1841,41 @@ impl Game {
 
     /// A step after [`Game::step_fight`]: the fighters' draw, Tekken Tag's task runner (0x346608), the camera.
     pub fn step_after(&mut self) {
+        let _total = probe::span(probe::Phase::StepAfter);
         let tag = self.fight.data.tag_moves;
-        self.step_faces();
-        self.step_heads();
+        {
+            let _s = probe::span(probe::Phase::Faces);
+            self.step_faces();
+        }
+        {
+            let _s = probe::span(probe::Phase::Heads);
+            self.step_heads();
+        }
         if !tag {
+            let _s = probe::span(probe::Phase::Hands);
             self.step_hands();
         }
-        self.step_springs();
+        {
+            let _s = probe::span(probe::Phase::Springs);
+            self.step_springs();
+        }
         // (the arena's tasks come first in the task list, started as it loads: person 71's draw before the dust's)
         if tag {
+            let _s = probe::span(probe::Phase::ArenaTasks);
             self.step_arena_tasks();
         }
         if let Some((striking, struck)) = self.fight.objects.pending.take() {
+            let _s = probe::span(probe::Phase::Objects);
+            // (round 40, DeepSeek objects/vfx audit: live effect objects beside
+            // the objects phase's calls/max, so its cost has a denominator)
+            probe::count(probe::Count::ObjectsLive, self.fight.objects.list.len() as u64);
             self.place_burns();
             self.fight.objects.step(&striking, &struck, false);
         }
-        let shot = [self.snapshot(0), self.snapshot(1)];
+        let shot = {
+            let _s = probe::span(probe::Phase::Snapshot);
+            [self.snapshot(0), self.snapshot(1)]
+        };
         if self.recorded.len() >= REPLAY_RING {
             self.recorded.pop_front();
         }
@@ -1750,8 +1888,10 @@ impl Game {
         }
         self.recorded_total += 1;
         if !tag {
+            let _s = probe::span(probe::Phase::Sound);
             self.step_sound();
         }
+        let _s = probe::span(probe::Phase::Camera);
         self.step_camera();
     }
 
@@ -1783,6 +1923,9 @@ impl Game {
         if let Some(mut s) = self.sound.take() {
             s.state.seed = self.fight.objects.seed;
             s.step(self);
+            // Round 37 (DeepSeek sound audit): events started per step, beside
+            // the Phase::Sound timing; the spike is the prize, not the average.
+            probe::count(probe::Count::SoundEvents, s.heard.len() as u64);
             self.fight.objects.seed = s.state.seed;
             self.sound = Some(s);
         }
@@ -2195,7 +2338,17 @@ impl Game {
     /// Node world matrices (metres) and the placement transform for fighter `i` (as shown: the replay's
     /// frame while one plays), the head turned to the opponent when it follows.
     pub fn pose(&self, i: usize) -> (Vec<Mat4>, Mat4) {
-        let (mut pose, place) = self.pose_animated(i);
+        probe::count(probe::Count::GamePoseFull, 1);
+        let (pose, place) = self.pose_animated(i);
+        (self.layer_pose(i, pose, place), place)
+    }
+
+    /// The layers over an animated pose (head split/turn, wolves, face, hands,
+    /// wings, looks), moved verbatim out of `pose` (round 31) so `spheres` can
+    /// layer the pose it already computed instead of posing again from the
+    /// same `&self`. The picture is identical by construction.
+    fn layer_pose(&self, i: usize, mut pose: Vec<Mat4>, place: Mat4) -> Vec<Mat4> {
+        let _t = probe::span(probe::Phase::PoseLayers);
         let nodes = &self.bodies[i].character.nodes;
         if !self.bodies[i].bones.is_empty() && head::TagLook::fits(|n| nodes.get(n)?.parent) {
             head::split_neck(nodes, &mut pose);
@@ -2219,7 +2372,7 @@ impl Game {
                 head::set_local(&self.bodies[i].character.nodes, &mut pose, n, rot);
             }
         }
-        (pose, place)
+        pose
     }
 
     /// The clip fighter `i` shows (clip index, borrowed from the opponent), for [`SecondaryBlend`].
@@ -2236,6 +2389,8 @@ impl Game {
 
     /// The pose as animated.
     fn pose_animated(&self, i: usize) -> (Vec<Mat4>, Mat4) {
+        let _t = probe::span(probe::Phase::PoseAnimated);
+        probe::count(probe::Count::GamePoseAnimated, 1);
         // (live, a borrowed clip is its owner's, as `clip` took it: in Force's co-op, any foe's)
         let (shown, other) = self.display.map_or_else(|| (self.snapshot(i), self.clip_owner(i)), |d| (d[i], &self.bodies[1 - i]));
         let (mut pose, place) = shown_pose(&self.bodies[i], other, &shown);
@@ -2278,6 +2433,7 @@ impl Game {
                 // (+0x84C: slot 6's height, read by the next frame's wave)
                 f.high = fixed_slots(b, &pose, place).get(6).map_or(0, |p| p[1]);
             }
+            probe::count(probe::Count::SpringSlots, b.springs.len() as u64);
             let springs = step_springs(b, &mut pose, place, &self.springs[i]);
             (self.flaps[i], self.springs[i]) = (f, springs);
         }
@@ -2296,9 +2452,14 @@ impl Game {
                 let (pose, place) = self.pose(i);
                 return volumes(&self.bodies[i], &pose, place);
             }
+            // (round 31: one `pose_animated`, layered for `slots[0]`. Before,
+            // `pose(i)` re-ran `pose_animated(i)` from the same `&self` — no
+            // interior mutability in the pose path, `snapshot`/`clip_owner`
+            // are `&self` with no RNG — so the second result equalled the
+            // first bit for bit and layering the retained pose is identical.)
             let (pose, place) = self.pose_animated(i);
             let mut v = volumes(&self.bodies[i], &pose, place);
-            v.slots[0] = volumes(&self.bodies[i], &self.pose(i).0, place).slots[0];
+            v.slots[0] = volumes(&self.bodies[i], &self.layer_pose(i, pose, place), place).slots[0];
             v
         })
     }
@@ -2360,7 +2521,7 @@ pub(crate) fn step_hands_face(body: &Body, f: &kumite_sim::Fighter, gd: &kumite_
             thrown_10: f.thrown && f.frame == 10,
         };
         let ops = m.properties.iter().flatten().filter(|q| q.frame == f.frame).map(|q| (q.op, q.arg));
-        hands.step(p, cues, ops);
+        probe::count(probe::Count::HandsSettled, hands.step(p, cues, ops));
     }
     // (Tekken Tag's faces run for a body without face poses too, on its faces 0)
     if body.face.is_some() || gd.tag_moves {
@@ -2486,6 +2647,7 @@ pub fn turn_head(b: &Body, pose: &mut [Mat4], local: Mat3) {
 
 /// A body's collision volumes for a pose (game units).
 pub fn volumes(body: &Body, pose: &[Mat4], place: Mat4) -> BodyVolumes {
+    probe::count(probe::Count::Volumes, 1);
     // Tekken Tag's slots (0x3AFAA0, 0x34EF20): each on its parent slot at the game's place for it, turned as the parent
     // (the drawn skeleton's bones are other lengths for a few bodies); then the strike slots past them, those the body
     // does not set at the origin (their matrices stay cleared)
@@ -2737,4 +2899,67 @@ pub fn parse_script(s: &str) -> Result<Vec<Pad>> {
         out.extend(std::iter::repeat_n(p, n));
     }
     Ok(out)
+}
+
+fn cached_or_init<T: Copy>(cache: &mut Option<T>, init: impl FnOnce() -> T) -> T {
+    *cache.get_or_insert_with(init)
+}
+
+#[cfg(test)]
+mod send_checks {
+    // Compile-time only (round 24, from Claude's reply #7): fails to build if Actor/Body/Moveset
+    // holds an Rc, a RefCell-shared handle or a raw pointer. The error names the field that
+    // blocks Send. This is the check that unblocks the load-fighters Preloader (Design 2):
+    // the worker thread can only carry Send values.
+    fn needs_send<T: Send>() {}
+    #[test]
+    fn actor_is_send() {
+        needs_send::<super::Actor>();
+    }
+    #[test]
+    fn body_is_send() {
+        needs_send::<super::Body>();
+    }
+    #[test]
+    fn moveset_is_send() {
+        needs_send::<super::Moveset>();
+    }
+}
+
+#[cfg(test)]
+mod game_data_cache_tests {
+    use super::*;
+
+    #[test]
+    fn cache_reuses_successful_values_and_does_not_keep_failures() -> Result<()> {
+        let cache: Mutex<HashMap<PathBuf, Arc<u8>>> = Mutex::new(HashMap::new());
+        let first = cached_value(&cache, PathBuf::from("a"), || Ok(7))?;
+        let second = cached_value(&cache, PathBuf::from("a"), || Ok(9))?;
+        assert!(Arc::ptr_eq(&first, &second));
+        assert_eq!(*second, 7);
+        let other = cached_value(&cache, PathBuf::from("b"), || Ok(11))?;
+        assert_eq!(*other, 11);
+        assert!(cached_value(&cache, PathBuf::from("c"), || Err(anyhow::anyhow!("nope"))).is_err());
+        let retried = cached_value(&cache, PathBuf::from("c"), || Ok(13))?;
+        assert_eq!(*retried, 13);
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod camera_sample_cache_tests {
+    #[test]
+    fn reused_camera_predicate_is_evaluated_once() {
+        let mut cached = None;
+        let mut evaluations = 0;
+        assert!(super::cached_or_init(&mut cached, || {
+            evaluations += 1;
+            true
+        }));
+        assert!(super::cached_or_init(&mut cached, || {
+            evaluations += 1;
+            false
+        }));
+        assert_eq!(evaluations, 1);
+    }
 }

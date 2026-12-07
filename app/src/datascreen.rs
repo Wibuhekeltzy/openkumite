@@ -327,7 +327,7 @@ impl Data {
             }
         });
         let cam = kumite_render::Camera::new(glam::Vec3::Z, glam::Vec3::ZERO, 1.0);
-        if let Err(e) = r.render_with(&cam, &[], &[], &[], None, &[], Some(&mut frame)) {
+        if let Err(e) = r.render_with(&cam, &[], &[], &[], None, &[], None, &[], Some(&mut frame)) {
             log::error!("render: {e:#}");
         }
         drop(frame);

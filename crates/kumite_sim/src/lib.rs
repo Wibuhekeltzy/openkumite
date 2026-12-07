@@ -2863,10 +2863,29 @@ impl Fighter {
     /// turned 180° (kumite_converter's reference attack-paths.md §9); with the original hardware → glTF axis change
     /// that makes glTF = (−x, −y, +z). Then the fighter's facing and position.
     pub fn attack_segments(&self, gd: &GameData) -> Vec<(Vec3, Vec3)> {
+        let mut out = Vec::new();
+        self.attack_segments_into(gd, &mut out);
+        out
+    }
+
+    /// Whether [`Fighter::attack_segments`] would be non-empty, without building the segments (round 44).
+    pub fn has_attack_segments(&self, gd: &GameData) -> bool {
         let mv = self.current_move(gd);
-        let Some(a) = &mv.attack else { return vec![] };
+        let Some(a) = &mv.attack else { return false };
         if self.connected || self.frame < mv.active[0] || self.frame > mv.active[1] {
-            return vec![];
+            return false;
+        }
+        let set = if matches!(self.character, Some(14 | 15)) && !a.alt_frames.is_empty() && !self.tag_rules(gd) { &a.alt_frames } else { &a.frames };
+        set.iter().any(|f| f.frame == self.frame && !f.segments.is_empty())
+    }
+
+    /// [`Fighter::attack_segments`] appended into the caller's Vec, existing contents preserved (round 44,
+    /// ChatGPT job verified against the real body; segment order and arithmetic unchanged).
+    pub fn attack_segments_into(&self, gd: &GameData, out: &mut Vec<(Vec3, Vec3)>) {
+        let mv = self.current_move(gd);
+        let Some(a) = &mv.attack else { return };
+        if self.connected || self.frame < mv.active[0] || self.frame > mv.active[1] {
+            return;
         }
         let turn = |v: Vec3, yaw: f32| {
             let (s, c) = yaw.dsin_cos();
@@ -2881,25 +2900,31 @@ impl Fighter {
             root + turn(p - root, self.yaw - self.root_yaw)
         };
         let set = if matches!(self.character, Some(14 | 15)) && !a.alt_frames.is_empty() && !self.tag_rules(gd) { &a.alt_frames } else { &a.frames };
-        set.iter().filter(|f| f.frame == self.frame).flat_map(|f| f.segments.iter().map(|s| (to_world(s[0]), to_world(s[1])))).collect()
+        for f in set.iter().filter(|f| f.frame == self.frame) {
+            for seg in &f.segments {
+                out.push((to_world(seg[0]), to_world(seg[1])));
+            }
+        }
     }
 
     /// Tekken Tag's strike this frame (0x34F288): each pair's segment from bone `start` to bone `end` of the pose, or
     /// from the end bone's place a frame before when `start` is 0.
     /// Ogre's (body 14) slot 0x13 is slot 6. True Ogre's slot 0x18 is his fire's (objects::TAG_FIRE).
     /// Slot 0x19 is the mist's (objects::TAG_MIST).
-    fn pair_segments(&self, gd: &GameData, bones: &[Vec3]) -> Vec<(Vec3, Vec3)> {
+    /// Appends to `out` in pair order (round 43: no intermediate Vec at either caller).
+    fn pair_segments_into(&self, gd: &GameData, bones: &[Vec3], out: &mut Vec<(Vec3, Vec3)>) {
         let mv = self.current_move(gd);
-        let Some(a) = mv.attack.as_ref().filter(|a| !a.pairs.is_empty()) else { return vec![] };
+        let Some(a) = mv.attack.as_ref().filter(|a| !a.pairs.is_empty()) else { return };
         if self.connected || self.frame < mv.active[0] || self.frame > mv.active[1] {
-            return vec![];
+            return;
         }
         if let Some(l) = self.laser(gd, bones) {
-            return vec![l];
+            out.push(l);
+            return;
         }
         let ogre = self.tag_rules(gd) && self.character == Some(14);
         let at = |b: &[Vec3], k: u32| b.get(if ogre && k == 0x13 { 6 } else { k as usize }).copied();
-        a.pairs.iter().filter_map(|&[s, e]| Some((if s == 0 { at(&self.last_bones, e)? } else { at(bones, s)? }, at(bones, e)?))).collect()
+        out.extend(a.pairs.iter().filter_map(|&[s, e]| Some((if s == 0 { at(&self.last_bones, e)? } else { at(bones, s)? }, at(bones, e)?))));
     }
 }
 
@@ -3124,6 +3149,12 @@ impl Walls {
         let (x, z) = (x as usize, z as usize);
         self.rows.get(z).and_then(|r| r.get(x / 8)).is_none_or(|b| b >> (x % 8) & 1 != 0)
     }
+}
+
+/// The x/z-only correction for a root entering a blocked cell from a free one. `None` walls never stop a fighter.
+fn wall_correction(walls: Option<&Walls>, now: Vec3, before: Vec3) -> Option<Vec3> {
+    let walls = walls?;
+    (walls.blocked(now) && !walls.blocked(before)).then(|| Vec3::new(before.x - now.x, 0.0, before.z - now.z))
 }
 
 /// Who can be K.O.'d to end the round.
@@ -3669,8 +3700,12 @@ impl Fight {
         if self.state == RoundState::Fighting && !linked {
             self.clock = self.clock.saturating_sub(1);
             // the players (0, the partner, Force's 3P and 4P) are down when all of them are
-            let players: Vec<&Fighter> = self.player_actors().into_iter().filter_map(|i| self.actor(i)).collect();
-            let players_down = players.iter().all(|p| p.health <= 0);
+            // round 45: no player list Vec (DeepSeek job, real signature); fold down+best health in one pass
+            let (player_ids, player_n) = self.player_actors();
+            let (players_down, players_best) = player_ids[..player_n]
+                .iter()
+                .filter_map(|&i| self.actor(i))
+                .fold((true, None::<i64>), |(down, best), p| (down && p.health <= 0, Some(best.map_or(i64::from(p.health), |b| b.max(i64::from(p.health))))));
             // (Ball 2 ON 2: the other side is down when both of it are)
             let others_down = self.fighters[1].health <= 0 && (self.ball.is_none() || self.extra.as_ref().is_none_or(|e| e.health <= 0));
             if players_down {
@@ -3683,7 +3718,7 @@ impl Fight {
                     let total = |s: [usize; 2]| s.into_iter().filter_map(|i| self.actor(i)).map(|f| i64::from(f.health.max(0))).sum::<i64>();
                     (total([0, 3]), total([1, 2]))
                 } else {
-                    (players.iter().map(|p| i64::from(p.health)).max().unwrap_or(0), i64::from(self.fighters[1].health))
+                    (players_best.unwrap_or(0), i64::from(self.fighters[1].health))
                 };
                 self.state = RoundState::TimeUp { winner: if a == b { None } else { Some(if a > b { 0 } else { 1 }) } };
             }
@@ -3692,13 +3727,19 @@ impl Fight {
 
     /// The players' actors: 0, the co-op partner (3), and Force's 3P and 4P (4, 5) when the melee is that
     /// wide. (A place nobody plays holds an inactive fighter at no health.)
-    pub fn player_actors(&self) -> Vec<usize> {
-        let mut v = vec![0];
+    pub fn player_actors(&self) -> ([usize; 4], usize) {
+        // round 45: at most 0, 3, 4, 5 — fixed buffer + count, no per-step Vec
+        let mut v = [0usize; 4];
+        let mut n = 1;
         if self.partner.is_some() {
-            v.push(3);
+            v[n] = 3;
+            n += 1;
         }
-        v.extend((4..6).filter(|&i| i < 4 + self.more.len()));
-        v
+        for i in (4..6).filter(|&i| i < 4 + self.more.len()) {
+            v[n] = i;
+            n += 1;
+        }
+        (v, n)
     }
 
     /// Actor `i` is on the players' side (0, 3, 4, 5).
@@ -4043,15 +4084,14 @@ impl Fight {
     /// An arena with walls: a fighter whose root moved into a blocked cell stays where it was (on the floor plan;
     /// its height moves on). Whether one was stopped.
     fn keep_off_walls(&mut self, before: [Vec3; 2]) -> bool {
-        let Some(w) = self.walls.clone() else { return false };
+        let Some(w) = self.walls.as_deref() else { return false };
         let mut stopped = false;
         for (f, b) in self.fighters.iter_mut().zip(before) {
             let now = f.root();
-            if !w.blocked(now) || w.blocked(b) {
-                continue;
+            if let Some(delta) = wall_correction(Some(w), now, b) {
+                f.position += delta;
+                stopped = true;
             }
-            f.position += Vec3::new(b.x - now.x, 0.0, b.z - now.z);
-            stopped = true;
         }
         stopped
     }
@@ -4525,10 +4565,11 @@ impl Fight {
         // postures before any reaction of this frame is applied (a trade checks both against the same state)
         let postures = [self.fighters[0].posture(gd), self.fighters[1].posture(gd)];
         for a in 0..2 {
-            let mut segs = self.fighters[a].attack_segments(gd);
-            segs.extend(self.fighters[a].pair_segments(gd, &bodies[a].bones));
+            let mut segs = Vec::new();
+            self.fighters[a].attack_segments_into(gd, &mut segs);
+            self.fighters[a].pair_segments_into(gd, &bodies[a].bones, &mut segs);
             if !self.fighters[a].connected {
-                segs.extend(self.objects.strikes(a));
+                self.objects.strikes_into(a, &mut segs);
             }
             self.fighters[a].last_bones.clone_from(&bodies[a].bones);
             strike_down[a] = segs.first().map_or(0.0, |(p, q)| p.y - q.y);
@@ -5073,6 +5114,23 @@ pub(crate) fn step_objects(objects: &mut objects::Objects, gd: &GameData, fighte
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wall_correction_restores_only_entries_from_free_cells_and_preserves_height() {
+        let walls = Walls { origin: [0.0, 0.0], cell: 1.0, size: [2, 1], rows: vec![vec![0b10]] };
+        let before = Vec3::new(500.0, 300.0, 500.0);
+        let now = Vec3::new(1500.0, 900.0, 500.0);
+        assert!(walls.blocked(now));
+        assert!(!walls.blocked(before));
+        assert_eq!(wall_correction(Some(&walls), now, before), Some(Vec3::new(-1000.0, 0.0, 0.0)));
+        assert_eq!(now + wall_correction(Some(&walls), now, before).unwrap(), Vec3::new(500.0, 900.0, 500.0));
+
+        assert_eq!(wall_correction(Some(&walls), now, now), None, "a blocked prior root is not restored");
+        let outside = Vec3::new(2500.0, 0.0, 500.0);
+        assert!(walls.blocked(outside), "off-grid roots count as blocked");
+        assert_eq!(wall_correction(Some(&walls), outside, before), Some(Vec3::new(-2000.0, 0.0, 0.0)));
+        assert_eq!(wall_correction(None, now, before), None, "without configured walls there is no correction");
+    }
 
     #[test]
     fn tekken_tags_root_is_scaled_and_cut_as_the_ps2s() {

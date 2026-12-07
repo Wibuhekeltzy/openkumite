@@ -16,6 +16,9 @@ serde.workspace = true
 serde_json.workspace = true
 kumite_assets.workspace = true
 kumite_sim.workspace = true
+# the Actor::load timing marks (round 25): std::time::Instant panics on wasm, so the
+# wasm-safe clock, as the app uses it
+web-time = "1"
 
 [dev-dependencies]
 png.workspace = true

@@ -1066,10 +1066,18 @@ impl Objects {
 
     /// Fighter `owner`'s strikes this frame: its striking objects' travel.
     pub fn strikes(&self, owner: usize) -> Vec<(Vec3, Vec3)> {
+        let mut out = Vec::new();
+        self.strikes_into(owner, &mut out);
+        out
+    }
+
+    /// Appends to `out` in list order (round 43: no intermediate Vec at the hit/ball callers).
+    pub fn strikes_into(&self, owner: usize, out: &mut Vec<(Vec3, Vec3)>) {
         if let Some(r) = &self.registered {
-            return r.iter().filter(|s| s.0 == owner).map(|s| (s.1, s.2)).collect();
+            out.extend(r.iter().filter(|s| s.0 == owner).map(|s| (s.1, s.2)));
+            return;
         }
-        self.list.iter().filter(|o| o.owner == owner && o.strikes && (o.kind != Kind::Breath || self.field == (o.owner % 2 == 1))).map(|o| (o.prev, o.pos)).collect()
+        out.extend(self.list.iter().filter(|o| o.owner == owner && o.strikes && (o.kind != Kind::Breath || self.field == (o.owner % 2 == 1))).map(|o| (o.prev, o.pos)));
     }
 }
 

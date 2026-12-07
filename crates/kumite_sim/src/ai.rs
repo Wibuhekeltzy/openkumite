@@ -917,7 +917,16 @@ fn force_move(sight: &Sight, s: &ForceSight) -> Option<Pad> {
     use crate::Fight;
     let (me, f) = (sight.me, s.fight);
     let standing = |i: usize| f.actor(i).filter(|a| !a.inactive && a.health > 0);
-    let partners: Vec<usize> = (0..f.actor_count()).filter(|&i| i != s.me && Fight::is_player(i) && standing(i).is_some()).collect();
+    // round 46 (DeepSeek job, real body): fixed buffers, no per-step Vecs. Players are 0/3/4/5
+    // (partners at most 3); actors cap at 12 in widen_coop, so non-players (near/close) at most 8.
+    let (mut partners_buf, mut partners_len) = ([0usize; 3], 0usize);
+    for i in 0..f.actor_count() {
+        if i != s.me && Fight::is_player(i) && standing(i).is_some() {
+            partners_buf[partners_len] = i;
+            partners_len += 1;
+        }
+    }
+    let partners = &partners_buf[..partners_len];
     let coop = !partners.is_empty();
     // (co-op: crouched too, posture & 1 (0x2021, 0x2829): some stances a walk never leaves; the routine's moves
     // stand up)
@@ -937,20 +946,54 @@ fn force_move(sight: &Sight, s: &ForceSight) -> Option<Pad> {
     // hurt takes its nearest first
     let hurt = |a: &Fighter| a.health <= a.max_health - 50 * ONE && (!coop || a.health <= a.max_health / 2);
     if hurt(me) {
-        let mut players: Vec<usize> = (0..f.actor_count()).filter(|&i| Fight::is_player(i) && standing(i).is_some_and(hurt)).collect();
+        let (mut players_buf, mut players_len) = ([0usize; 4], 0usize);
+        for i in 0..f.actor_count() {
+            if Fight::is_player(i) && standing(i).is_some_and(hurt) {
+                players_buf[players_len] = i;
+                players_len += 1;
+            }
+        }
+        let players = &mut players_buf[..players_len];
         players.sort_by_key(|&i| (standing(i).map_or(0, |a| a.health), i));
         // (one that cannot sidestep only reaches the chickens on its own line, within the pickup's 500)
         let deep = |c: &glam::Vec3| flat(*c - p).dot(glam::Vec3::Y.cross(f.screen_right)).abs();
-        let mut left: Vec<glam::Vec3> = s.pickups.iter().copied().filter(|c| sidesteps(me, sight.gd) || deep(c) < 400.0).collect();
-        for i in players {
-            let Some(k) = (0..left.len()).min_by(|&a, &b| dist2(left[a], pos(i)).total_cmp(&dist2(left[b], pos(i)))) else { break };
-            let c = left.swap_remove(k);
+        // round 50 (ChatGPT job): inline eligible buffer + exact heap fallback; swap_remove sequence kept
+        let (mut inline_left, mut inline_len) = ([glam::Vec3::ZERO; 16], 0usize);
+        let mut overflow_left: Vec<glam::Vec3> = Vec::new();
+        for c in s.pickups.iter().copied() {
+            if sidesteps(me, sight.gd) || deep(&c) < 400.0 {
+                if inline_len < 16 && overflow_left.is_empty() {
+                    inline_left[inline_len] = c;
+                    inline_len += 1;
+                } else {
+                    if overflow_left.is_empty() {
+                        overflow_left.reserve(inline_len + 1);
+                        overflow_left.extend_from_slice(&inline_left[..inline_len]);
+                    }
+                    overflow_left.push(c);
+                }
+            }
+        }
+        let left: &mut [glam::Vec3] = if overflow_left.is_empty() { &mut inline_left[..inline_len] } else { &mut overflow_left[..] };
+        let mut left_len = left.len();
+        for &i in players.iter() {
+            let Some(k) = (0..left_len).min_by(|&a, &b| dist2(left[a], pos(i)).total_cmp(&dist2(left[b], pos(i)))) else { break };
+            let c = left[k];
+            left_len -= 1;
+            left[k] = left[left_len];
             if i == s.me {
                 return Some(force_go(me, c, f));
             }
         }
     }
-    let near: Vec<usize> = (0..f.actor_count()).filter(|&i| !Fight::is_player(i) && standing(i).is_some() && dist2(pos(i), p) < 2500.0 * 2500.0).collect();
+    let (mut near_buf, mut near_len) = ([0usize; 8], 0usize);
+    for i in 0..f.actor_count() {
+        if !Fight::is_player(i) && standing(i).is_some() && dist2(pos(i), p) < 2500.0 * 2500.0 {
+            near_buf[near_len] = i;
+            near_len += 1;
+        }
+    }
+    let near = &near_buf[..near_len];
     // co-op: my foe (the co-op melee's pick, spread over the soldiers) standing out of reach, a partner's or one
     // waiting as I do: in to it, as a player does, dashing on into a run (forward: along the line to it; f, n, f
     // held)
@@ -972,9 +1015,16 @@ fn force_move(sight: &Sight, s: &ForceSight) -> Option<Pad> {
     }
     // the two nearest soldiers on either side, both still over 700 away: out of their line, so both come from
     // in front (by the stage's edge, back towards its middle)
-    let mut close: Vec<usize> = near.iter().copied().filter(|&i| dist2(pos(i), p) < 1800.0 * 1800.0).collect();
+    let (mut close_buf, mut close_len) = ([0usize; 8], 0usize);
+    for &i in near {
+        if dist2(pos(i), p) < 1800.0 * 1800.0 {
+            close_buf[close_len] = i;
+            close_len += 1;
+        }
+    }
+    let close = &mut close_buf[..close_len];
     close.sort_by(|&a, &b| dist2(pos(a), p).total_cmp(&dist2(pos(b), p)));
-    if let [a, b, ..] = close[..] {
+    if let [a, b, ..] = *close {
         let (da, db) = (flat(pos(a) - p), flat(pos(b) - p));
         if da.dot(db) < -0.5 * da.length() * db.length() && da.length() > 700.0 {
             let side = flat(pos(b) - pos(a)).cross(glam::Vec3::Y);
@@ -1182,6 +1232,8 @@ pub struct Ai {
     op_prev: Option<Current>,
     list_b: Vec<Ent>,
     list_d: Vec<Ent>,
+    /// round 50 (DeepSeek job): reusable usable() output, no per-call Vec or list clone
+    usable_scratch: std::cell::RefCell<Vec<Ent>>,
     delay: Option<(Ent, i32)>,
     low_guard: i32,
     /// Tekken Tag's S+0x328: frames lying with something to do (0x388FA8).
@@ -1359,6 +1411,7 @@ impl Ai {
             op_prev: None,
             list_b: Vec::new(),
             list_d: Vec::new(),
+            usable_scratch: std::cell::RefCell::new(Vec::new()),
             delay: None,
             low_guard: -1,
             lying: 0,
@@ -1862,15 +1915,20 @@ impl Ai {
                 self.chain -= 1;
                 self.chain_move = m.id;
                 if cx.escapable() || cx.chance(self.p.throw_escape_prob) {
-                    let list: Vec<Ent> = cx.my_list().into_iter().take(48).collect();
+                    let (mut list, mut list_len) = ([None; 48], 0usize);
+                    for e in cx.my_list().into_iter().take(48) {
+                        list[list_len] = Some(e);
+                        list_len += 1;
+                    }
                     let mut v = 0;
-                    if !list.is_empty() {
-                        let e = list[cx.randint(list.len() as i32) as usize];
-                        v = match e.cond {
-                            0x3A | 0x3C => 1,
-                            0x3B => 2,
-                            _ => e.cmd,
-                        };
+                    if list_len != 0 {
+                        if let Some(e) = list[cx.randint(list_len as i32) as usize] {
+                            v = match e.cond {
+                                0x3A | 0x3C => 1,
+                                0x3B => 2,
+                                _ => e.cmd,
+                            };
+                        }
                     }
                     if v != 0 {
                         self.cmd_to_pad(cx, v, None);
@@ -1882,7 +1940,7 @@ impl Ai {
             }
             // the thrower: the next part of a chain throw, input at its window's start + 1
             if !same && self.chain >= 0 && self.chain < self.p.max_string_length - 1 && cx.chance(self.p.string_continue_prob) {
-                let mut list = Vec::new();
+                let (mut list, mut list_len) = ([None; 6], 0usize);
                 for e in cx.my_list() {
                     if !cx.req_ok(&e) {
                         continue;
@@ -1895,20 +1953,22 @@ impl Ai {
                         cx.data.chain_ok(e.dest, cx.op_moveset, coin)
                     };
                     if ok && (e.cond == 0 || cx.engine_cond(&e)) {
-                        list.push(e);
-                        if list.len() >= 6 {
+                        list[list_len] = Some(e);
+                        list_len += 1;
+                        if list_len >= 6 {
                             break;
                         }
                     }
                 }
-                if list.is_empty() {
+                if list_len == 0 {
                     (self.chain, self.chain_fire, self.chain_entry) = (-1, -1, None);
                 } else {
                     self.chain += 1;
                     self.chain_move = m.id;
-                    let e = list[cx.randint(list.len() as i32) as usize];
-                    self.chain_fire = e.ws + 1;
-                    self.chain_entry = Some(e);
+                    if let Some(e) = list[cx.randint(list_len as i32) as usize] {
+                        self.chain_fire = e.ws + 1;
+                        self.chain_entry = Some(e);
+                    }
                 }
             }
             match self.chain_entry {
@@ -3683,20 +3743,20 @@ impl Ai {
     /// an attack only while his comes later, and only P32 of them. With none usable (or turned away), the list ends
     /// and the string starters are left out (+0x144). Returns whether the frame is done.
     fn string_followup(&mut self, cx: &mut Cx) -> bool {
-        let list = self.usable(cx, &self.list_c.clone());
+        let list_len = self.usable_into(cx, &self.list_c);
         let end = |s: &mut Self| {
             (s.lc_c, s.nostart) = (0, true);
             s.list_c.clear();
             false
         };
-        if list.is_empty() || self.turn >= 0x2000 {
+        if list_len == 0 || self.turn >= 0x2000 {
             return end(self);
         }
         if (cx.rand() & 0xFFF) >= self.p.followup_prob_a {
             self.out = self.prev_out & 0xF000;
             return true;
         }
-        let e = list[cx.randint(list.len() as i32) as usize];
+        let e = self.usable_scratch.borrow()[cx.randint(list_len as i32) as usize];
         let rec = cx.rec(e.dest);
         if let Some(r) = rec.filter(|r| r.as_ != 0) {
             self.lc_c += 1;
@@ -3809,14 +3869,17 @@ impl Ai {
 
     /// Tekken Tag's frame filter of the follow-up inputs (0x387600, 0x38A928): in its window, its gate, the per-alias
     /// rule and its condition.
-    fn usable(&self, cx: &mut Cx, list: &[Ent]) -> Vec<Ent> {
-        let mut out = Vec::new();
+    /// Fills the scratch with the usable entries (same predicate order/short-circuit/RNG as the
+    /// old Vec version) and returns their count; pick from `usable_scratch` before the next call.
+    fn usable_into(&self, cx: &mut Cx, list: &[Ent]) -> usize {
+        let mut out = self.usable_scratch.borrow_mut();
+        out.clear();
         for e in list {
             if cx.in_window(e) && cx.req_ok(e) && cx.data.follow_ok(e.dest, cx.my_moveset, self.difficulty, cx.rng) && self.cond_ok(cx, e) {
                 out.push(*e);
             }
         }
-        out
+        out.len()
     }
 
     /// Tekken Tag's 0x387518: an attack the follow-up lists leave out (1 in 32 never): near him inside his string,
@@ -3874,16 +3937,16 @@ impl Ai {
     /// while his hit comes later, up to P36 jumps and my attack limit, not vetoed. A jump keeps the list, another
     /// keeps it with P38.
     fn jump_followup(&mut self, cx: &mut Cx) -> bool {
-        let list = self.usable(cx, &self.list_b.clone());
+        let list_len = self.usable_into(cx, &self.list_b);
         let end = |s: &mut Self| {
             (s.lc_b, s.nc_b) = (0, 0);
             s.list_b.clear();
         };
-        if list.is_empty() || self.turn >= 0x2000 {
+        if list_len == 0 || self.turn >= 0x2000 {
             end(self);
             return false;
         }
-        let e = list[cx.randint(list.len() as i32) as usize];
+        let e = self.usable_scratch.borrow()[cx.randint(list_len as i32) as usize];
         let Some(r) = cx.rec(e.dest) else {
             end(self);
             return false;
@@ -3910,20 +3973,20 @@ impl Ai {
     /// P3C one of them, else the direction held and the frame done; an attack only while fewer than P3A moves of
     /// the string went by, under my attack limit, before his hit and not vetoed.
     fn attack_followup(&mut self, cx: &mut Cx) -> bool {
-        let list = self.usable(cx, &self.list_d.clone());
+        let list_len = self.usable_into(cx, &self.list_d);
         let end = |s: &mut Self| {
             (s.lc_d, s.nc_d) = (0, 0);
             s.list_d.clear();
             false
         };
-        if list.is_empty() || self.turn >= 0x2000 {
+        if list_len == 0 || self.turn >= 0x2000 {
             return end(self);
         }
         if (cx.rand() & 0xFFF) >= self.p.followup_prob_c {
             self.out = self.prev_out & 0xF000;
             return true;
         }
-        let e = list[cx.randint(list.len() as i32) as usize];
+        let e = self.usable_scratch.borrow()[cx.randint(list_len as i32) as usize];
         let Some(r) = cx.rec(e.dest) else { return end(self) };
         if r.as_ != 0 && (self.lc_d >= self.p.consecutive_attack_limit_b || self.natk >= self.natk_max || self.until < r.as_ || self.veto(cx, &r)) {
             return end(self);
@@ -3939,7 +4002,7 @@ impl Ai {
     fn delayed_input(&mut self, cx: &mut Cx) -> bool {
         let Some((e, at)) = self.delay else { return false };
         let r = cx.rec(e.dest);
-        let ok = !self.usable(cx, &[e]).is_empty() && self.turn < 0x2000 && r.is_none_or(|r| r.as_ == 0 || self.until >= r.as_);
+        let ok = self.usable_into(cx, &[e]) != 0 && self.turn < 0x2000 && r.is_none_or(|r| r.as_ == 0 || self.until >= r.as_);
         if !ok {
             self.delay = None;
             return false;

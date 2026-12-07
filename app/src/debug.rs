@@ -152,6 +152,17 @@ pub struct VideoInfo {
     pub max_texture: u32,
 }
 
+fn sorted_frame_times(samples: &VecDeque<f32>) -> ([f32; 240], usize) {
+    let mut sorted = [0.0f32; 240];
+    let len = samples.len();
+    debug_assert!(len <= sorted.len(), "frame_tick caps the history at 240 samples");
+    for (out, &sample) in sorted.iter_mut().zip(samples) {
+        *out = sample;
+    }
+    sorted[..len].sort_by(f32::total_cmp);
+    (sorted, len)
+}
+
 impl Debug {
     pub fn new(enabled: bool, models: [usize; 2], stage: usize) -> Self {
         Self {
@@ -436,8 +447,8 @@ impl Debug {
     /// The video statistics in the corner (OPTION > GRAPHICS > STATS, `--stats`, F10): frame rate and times, what
     /// the CPU and the GPU draw, the window, the 3D scene's resolution, the settings, the GPU.
     pub fn video_stats(&self, ctx: &egui::Context, v: &VideoInfo) {
-        let mut sorted: Vec<f32> = self.frame_times.iter().copied().collect();
-        sorted.sort_by(f32::total_cmp);
+        let (mut sorted_storage, sample_count) = sorted_frame_times(&self.frame_times);
+        let sorted = &mut sorted_storage[..sample_count];
         let n = sorted.len().max(1);
         let avg = sorted.iter().sum::<f32>() / n as f32;
         let max = sorted.last().copied().unwrap_or(0.0);
@@ -1087,5 +1098,21 @@ mod under_tests {
         assert_eq!(shapes, 1);
         let (none, all) = split_under(ctx.tessellate(Vec::new(), 1.0));
         assert!(none.is_empty() && all.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod frame_time_tests {
+    #[test]
+    fn stack_sorted_frame_samples_match_the_previous_vec_sort() {
+        let samples = std::collections::VecDeque::from([16.7, 33.0, 8.2, 16.7]);
+        let mut expected: Vec<_> = samples.iter().copied().collect();
+        expected.sort_by(f32::total_cmp);
+        let (actual_storage, len) = super::sorted_frame_times(&samples);
+        assert_eq!(&actual_storage[..len], expected);
+
+        let (empty, len) = super::sorted_frame_times(&Default::default());
+        assert!(empty[..len].is_empty());
+        assert_eq!(len, 0);
     }
 }

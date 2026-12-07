@@ -95,7 +95,7 @@ fn ttt_fighters_on_an_arena() {
     }
     let mut cam = Camera::new(Vec3::new(0.0, 1.3, 4.5), Vec3::new(0.0, 0.9, 0.0), 0.8);
     (cam.sky_cull, cam.sky_depth, cam.background) = (stage.sky_cull, true, Some(stage.background));
-    r.render_with(&cam, &sky.iter().collect::<Vec<_>>(), &statics.iter().collect::<Vec<_>>(), &gpu.iter().collect::<Vec<_>>(), None, &[], None).unwrap();
+    r.render_with(&cam, &sky.iter().collect::<Vec<_>>(), &statics.iter().collect::<Vec<_>>(), &[], None, &gpu.iter().collect::<Vec<_>>(), None, &[], None).unwrap();
     let img = r.capture().unwrap();
     let path = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("ttt.png");
     let mut enc = png::Encoder::new(std::fs::File::create(&path).unwrap(), img.width, img.height);
@@ -120,6 +120,10 @@ fn a_long_shadow_is_not_cut_short() {
     let tex: Vec<_> = stage.textures.iter().map(|t| r.texture(t.width, t.height, &t.rgba)).collect();
     let conv = |m: &kumite_assets::Mesh| -> Vec<StaticVertex> { m.vertices.iter().map(|v| StaticVertex { pos: v.pos, uv: v.uv, color: v.color, cell: v.cell, normal: v.normal }).collect() };
     let statics: Vec<_> = stage.meshes.iter().map(|m| r.static_mesh(&conv(m), &m.indices, tex[m.texture].clone()).blended(m.blend)).collect();
+    // (round 25: the strips the frame used to build per frame — built here from the same
+    // meshes, so the gloss still draws; the shadow test measures pixels the gloss lies on.)
+    let mut strips = Vec::new();
+    kumite_render::build_strips(&statics, &[], &mut strips);
     // a fighter standing at the origin, its own mesh its shadow's
     let index: serde_json::Value = assets.gamedata("movesets/index.json").unwrap();
     let m = &index["models"][0];
@@ -136,7 +140,7 @@ fn a_long_shadow_is_not_cut_short() {
     let mut cam = Camera::new(Vec3::new(0.0, 10.0, -14.0), Vec3::ZERO, 0.8);
     let mut shot = |shadow| {
         cam.shadow = shadow;
-        r.render_with(&cam, &[], &statics.iter().collect::<Vec<_>>(), &[&model], None, &[], None).unwrap();
+        r.render_with(&cam, &[], &statics.iter().collect::<Vec<_>>(), &strips, None, &[&model], None, &[], None).unwrap();
         (r.capture().unwrap(), cam.projection(960.0 / 720.0) * cam.view())
     };
     let (lit, view_proj) = shot(None);

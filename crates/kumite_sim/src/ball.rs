@@ -284,11 +284,12 @@ impl Fight {
     }
 
     /// The actors on the court: the two fighters, or (2 ON 2) the four, the players' side first.
-    pub fn ball_actors(&self) -> Vec<usize> {
+    pub fn ball_actors(&self) -> &'static [usize] {
+        // round 45: fixed court lists, no per-call Vec (ChatGPT job, real signature)
         if self.ball_doubles() {
-            vec![0, 3, 1, 2]
+            &[0, 3, 1, 2]
         } else {
-            vec![0, 1]
+            &[0, 1]
         }
     }
 
@@ -308,9 +309,16 @@ impl Fight {
 
     /// A side's place: its fighter's, or (2 ON 2) the middle of its two.
     fn side_pos(&self, side: usize) -> [i32; 3] {
-        let members: Vec<[i32; 3]> = self.ball_actors().into_iter().filter(|&i| side_of(i) == side).map(|i| self.pos_of(i)).collect();
-        let n = members.len().max(1) as i32;
-        let sum = members.iter().fold([0; 3], |a, p| [a[0] + p[0], a[1] + p[1], a[2] + p[2]]);
+        // round 46 (ChatGPT job): single-pass sum, no members Vec; same order, same n.max(1) division
+        let (mut sum, mut count) = ([0; 3], 0i32);
+        for &i in self.ball_actors() {
+            if side_of(i) == side {
+                let p = self.pos_of(i);
+                sum = [sum[0] + p[0], sum[1] + p[1], sum[2] + p[2]];
+                count += 1;
+            }
+        }
+        let n = count.max(1);
         [sum[0] / n, sum[1] / n, sum[2] / n]
     }
 
@@ -332,7 +340,7 @@ impl Fight {
     pub(crate) fn ball_fighters(&mut self) {
         let court_z = if self.ball_doubles() { COURT_Z_DOUBLES } else { COURT_Z };
         let gd = self.data.clone();
-        for i in self.ball_actors() {
+        for &i in self.ball_actors() {
             let Some(f) = self.actor_mut(i) else { continue };
             let Some(&BallPush { push, frames: [from, to], .. }) = gd.ball.pushes.iter().find(|p| p.aliases.contains(&f.alias)) else { continue };
             if push > 0.0 && (from..=to).contains(&f.frame) {
@@ -340,7 +348,7 @@ impl Fight {
                 f.position -= Vec3::new(f.yaw.dsin(), 0.0, f.yaw.dcos()) * push;
             }
         }
-        for i in self.ball_actors() {
+        for &i in self.ball_actors() {
             let Some(f) = self.actor_mut(i) else { continue };
             let (lo, hi) = if side_of(i) == 0 { (-FIGHTER_X, 0.0) } else { (0.0, FIGHTER_X) };
             // the root (P+0xF68) is kept in, by moving the fighter (Tekken Tag's moves carry the root off its place)
@@ -371,19 +379,39 @@ impl Fight {
         // now; keep the last pose for the ball too if Tekken Tag's fast strikes pass through it
         // (a move that starts an effect object, Gon's fire and gas, strikes with the object's: 0x80047D98 reads
         // 0x8006E51C's segments when the descriptor's byte 0 is 0x18 or more)
-        b.strikes = self
-            .ball_actors()
-            .into_iter()
-            .filter_map(|i| {
-                let f = self.actor(i)?;
-                let mut s = f.attack_segments(gd);
-                s.extend(bodies.get(i).map_or_else(Vec::new, |v| f.pair_segments(gd, &v.bones)));
-                s.extend(self.objects.strikes(i));
-                Some((i, s))
-            })
-            .collect();
-        let roots = self.ball_actors().into_iter().filter_map(|i| Some((i, self.actor(i)?.root()))).collect();
-        b.past = [roots, std::mem::take(&mut b.past[0])];
+        // round 48 (DeepSeek job, cut off mid-reply; design adopted): recycle the inner strike
+        // buffers and both past buffers instead of fresh Vecs every step; same contents/order/skips
+        let mut recycled: [Vec<(Vec3, Vec3)>; 4] = std::array::from_fn(|_| Vec::new());
+        let mut recycled_n = 0usize;
+        for (_, v) in b.strikes.drain(..) {
+            if recycled_n < recycled.len() {
+                recycled[recycled_n] = v;
+                recycled_n += 1;
+            }
+        }
+        for &i in self.ball_actors() {
+            let Some(f) = self.actor(i) else { continue };
+            let mut s = if recycled_n > 0 {
+                recycled_n -= 1;
+                std::mem::take(&mut recycled[recycled_n])
+            } else {
+                Vec::new()
+            };
+            s.clear();
+            f.attack_segments_into(gd, &mut s);
+            if let Some(v) = bodies.get(i) {
+                f.pair_segments_into(gd, &v.bones, &mut s);
+            }
+            self.objects.strikes_into(i, &mut s);
+            b.strikes.push((i, s));
+        }
+        b.past.swap(0, 1);
+        b.past[0].clear();
+        for &i in self.ball_actors() {
+            if let Some(f) = self.actor(i) {
+                b.past[0].push((i, f.root()));
+            }
+        }
         self.ball = Some(b);
         self.ball_rules = rules;
     }
@@ -488,7 +516,8 @@ impl Fight {
                         b.charge[side] = 0;
                         (b.state, b.timer) = (7, 5);
                         b.events.push(BallEvent::Impact);
-                        for v in self.point_losers(side) {
+                        let (losers, losers_len) = self.point_losers(side);
+                        for &v in &losers[..losers_len] {
                             if let Some(f) = self.actor_mut(v) {
                                 f.health = (f.health - 30 * ONE).max(0);
                             }
@@ -532,7 +561,7 @@ impl Fight {
             }
             if b.cooldown > 0 {
                 b.cooldown -= 1;
-            } else if !self.ball_attacked(gd, b) && !self.ball_actors().into_iter().any(|i| self.actor(i).is_some_and(|f| f.locked)) {
+            } else if !self.ball_attacked(gd, b) && !self.ball_actors().iter().copied().any(|i| self.actor(i).is_some_and(|f| f.locked)) {
                 self.ball_body(gd, bodies, b);
             }
         }
@@ -540,14 +569,25 @@ impl Fight {
     }
 
     /// Who a point on `side` costs: its fighter, or (2 ON 2) both of its two still standing.
-    fn point_losers(&self, side: usize) -> Vec<usize> {
-        let members: Vec<usize> = self.ball_actors().into_iter().filter(|&i| side_of(i) == side).collect();
-        let standing: Vec<usize> = members.iter().copied().filter(|&i| self.actor(i).is_some_and(|f| f.health > 0)).collect();
-        if standing.is_empty() {
-            members
-        } else {
-            standing
+    fn point_losers(&self, side: usize) -> ([usize; 4], usize) {
+        // round 46 (ChatGPT job): fixed court buffer, stable in-place standing compaction;
+        // nobody standing leaves the members untouched (the old empty-standing fallback)
+        let (mut members, mut len) = ([0usize; 4], 0usize);
+        for &i in self.ball_actors() {
+            if side_of(i) == side {
+                members[len] = i;
+                len += 1;
+            }
         }
+        let mut standing = 0usize;
+        for read in 0..len {
+            let i = members[read];
+            if self.actor(i).is_some_and(|f| f.health > 0) {
+                members[standing] = i;
+                standing += 1;
+            }
+        }
+        (members, if standing == 0 { len } else { standing })
     }
 
     /// The fighters' attack segments against the ball (0x80047D98): returns whether one hit it.
@@ -555,9 +595,18 @@ impl Fight {
         let centre = to_sim(b.pos);
         let sphere = Sphere { centre, radius: RADIUS, zone: 0 };
         // who hit it with last step's strikes, the players' side first (with two: P1 before P2)
-        let hitters: Vec<(usize, Vec3)> = b.strikes.iter().filter_map(|(i, s)| s.iter().find(|(p, q)| segment_hits(*p, *q, &sphere)).map(|(p, q)| (*i, *q - *p))).collect();
-        let Some(&(h, d)) = hitters.first() else { return false };
-        let both = hitters.iter().any(|&(i, _)| side_of(i) != side_of(h));
+        // round 48 (ChatGPT job): single-pass first-hitter + both, no hitters Vec; full scan kept
+        let mut first: Option<(usize, Vec3)> = None;
+        let mut both = false;
+        for (i, s) in &b.strikes {
+            if let Some(&(p, q)) = s.iter().find(|(p, q)| segment_hits(*p, *q, &sphere)) {
+                match first {
+                    Some((h, _)) => both |= side_of(*i) != side_of(h),
+                    None => first = Some((*i, q - p)),
+                }
+            }
+        }
+        let Some((h, d)) = first else { return false };
         let o = self.ball_target(h);
         let Some(f) = self.actor(h) else { return false };
         if f.connected {
@@ -668,10 +717,10 @@ impl Fight {
     /// The ball's segments against the fighters' hurt spheres (0x80047F14).
     fn ball_body(&mut self, gd: &GameData, bodies: &[&crate::BodyVolumes], b: &mut Ball) {
         let mut hit = None;
-        for v in self.ball_actors() {
+        for &v in self.ball_actors() {
             let Some(body) = bodies.get(v) else { continue };
             // a body striking this step (+0xE3 set) does not bump it (the PS1's kick met it a step later, no bump between)
-            if self.actor(v).is_some_and(|f| !f.attack_segments(gd).is_empty()) {
+            if self.actor(v).is_some_and(|f| f.has_attack_segments(gd)) {
                 continue;
             }
             // 2 ON 2: one out of the round is not hit

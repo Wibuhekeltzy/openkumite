@@ -17,7 +17,7 @@ fn the_floor_hides_the_model_under_it() {
     // looking down through the floor at the wall
     let mut cam = Camera::new(Vec3::new(0.0, 2.0, 5.0), Vec3::new(0.0, -1.0, -10.0), 0.8);
     (cam.sky_cull, cam.sky_depth) = (false, true);
-    r.render_with(&cam, &[&wall], &[&floor], &[], None, &[], None).unwrap();
+    r.render_with(&cam, &[&wall], &[&floor], &[], None, &[], None, &[], None).unwrap();
     let img = r.capture().unwrap();
     let p = &img.rgba[((img.height / 2 * img.width + img.width / 2) * 4) as usize..][..4];
     assert!(p[1] > p[0], "the wall over the floor: {p:?}");
@@ -36,7 +36,7 @@ fn the_scenes_ground_shows_over_the_floor() {
     let ground = r.sorted_mesh(&quad([[-50.0, -0.05, -50.0], [50.0, -0.05, -50.0], [50.0, -0.05, 50.0], [-50.0, -0.05, 50.0]], [0.5, 0.0, 0.0, 1.0]), &idx, white);
     let mut cam = Camera::new(Vec3::new(0.0, 2.0, 5.0), Vec3::new(0.0, -1.0, -10.0), 0.8);
     (cam.sky_cull, cam.sky_depth, cam.sky_scene) = (false, true, true);
-    r.render_with(&cam, &[&ground], &[&floor], &[], None, &[], None).unwrap();
+    r.render_with(&cam, &[&ground], &[&floor], &[], None, &[], None, &[], None).unwrap();
     let img = r.capture().unwrap();
     let p = &img.rgba[((img.height / 2 * img.width + img.width / 2) * 4) as usize..][..4];
     assert!(p[0] > p[1] && (126..=129).contains(&p[0]), "the ground over the floor, its red at half: {p:?}");
@@ -55,7 +55,7 @@ fn an_effect_is_not_moved_with_the_floor() {
     let mut cam = Camera::new(Vec3::new(30.0, 1.0, 5.0), Vec3::new(30.0, 1.0, 0.0), 0.8);
     cam.floor = glam::Mat4::from_translation(Vec3::new(25.0, 0.0, 0.0));
     let particles = kumite_render::Particles { texture: &white, alpha: &[], additive: &spark, flat_alpha: &[], flat_add: &[], soft_alpha: &[], soft_add: &[], sheets: &[] };
-    r.render_with(&cam, &[], &[], &[], Some(&particles), &[], None).unwrap();
+    r.render_with(&cam, &[], &[], &[], None, &[], Some(&particles), &[], None).unwrap();
     let img = r.capture().unwrap();
     let p = &img.rgba[((img.height / 2 * img.width + img.width / 2) * 4) as usize..][..4];
     assert!(p[..3].iter().all(|&c| c > 200), "the spark at the centre: {p:?}");
