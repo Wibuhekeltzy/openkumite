@@ -402,7 +402,21 @@ fn vs_static(@location(0) pos: vec3<f32>, @location(1) uv: vec2<f32>, @location(
 @vertex
 fn vs_particle(@location(0) pos: vec3<f32>, @location(1) uv: vec2<f32>, @location(2) color: vec4<f32>,
                @location(3) cell: vec4<f32>, @location(4) normal: vec4<f32>) -> VsOut {
-    return static_vertex(pos, uv, color, cell, normal, mat4x4<f32>(vec4(1.0, 0.0, 0.0, 0.0), vec4(0.0, 1.0, 0.0, 0.0), vec4(0.0, 0.0, 1.0, 0.0), vec4(0.0, 0.0, 0.0, 1.0)));
+    // Minimal, not static_vertex with an identity matrix: particle quads are
+    // already at their world places, and static_vertex drags the stage
+    // machinery (grass lattice, cell LOD, dynamic floor_shades indexing)
+    // into the startup particle pipelines, which force-closes on Adreno
+    // (#474). env/normal/fog are kept for fs_particle_soft_alpha.
+    var o: VsOut;
+    o.clip = g.view_proj * vec4(pos, 1.0);
+    o.uv = env_uv(uv, normal, pos, g.eye.xyz);
+    o.color = color;
+    o.world = pos;
+    o.normal = normal.xyz;
+    o.env = cell;
+    o.fog = fog_of(normal, o.clip.w);
+    o.dropped = select(0.0, 1.0, cut_near(o.clip.w, cell));
+    return o;
 }
 
 // Tekken Tag's arena: the texture coordinates its VU1 microcode makes (n.w, the batch's flags): 1 (0x16E) and 2
