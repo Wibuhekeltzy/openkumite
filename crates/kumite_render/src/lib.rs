@@ -861,9 +861,6 @@ impl Renderer {
             let attempt = || -> Result<Option<Self>> {
                 let surface = instance.create_surface(target.clone())?;
                 let adapter = pollster::block_on(Self::adapter(&instance, Some(&surface)))?;
-                if i == 0 && allowed.contains(Backends::GL) && adreno(&adapter.get_info().name) {
-                    return Ok(None);
-                }
                 pollster::block_on(Self::with_adapter(instance, Some(surface), adapter, width, height)).map(Some)
             };
             match attempt() {
@@ -3235,6 +3232,20 @@ mod tests {
         let px = [200, 100, 50, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
         assert_eq!(halve(2, 2, &px), Some((1, 1, vec![197, 98, 49, 63])));
         assert_eq!(halve(2, 2, &px[..8]), None);
+    }
+
+    /// Adreno startup: vs_particle is minimal — no env_uv / fog_of /
+    /// cut_near calls dragged into the startup particle pipelines.
+    #[test]
+    fn adreno_particle_shader_shape() {
+        let src = include_str!("shader.wgsl");
+        let start = src.find("fn vs_particle(").expect("vs_particle exists");
+        let rest = &src[start..];
+        let end = ["\nfn ", "\n@vertex", "\n@fragment"].iter().filter_map(|m| rest[1..].find(m).map(|i| i + 1)).min().unwrap_or(rest.len());
+        let body = &rest[..end];
+        for call in ["env_uv(", "fog_of(", "cut_near(", "static_vertex(pos"] {
+            assert!(!body.contains(call), "vs_particle has no {call}");
+        }
     }
 
     /// A roll turns the picture anticlockwise: what is to the right of the target goes up.

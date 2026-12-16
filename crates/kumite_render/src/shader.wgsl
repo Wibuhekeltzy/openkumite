@@ -402,20 +402,21 @@ fn vs_static(@location(0) pos: vec3<f32>, @location(1) uv: vec2<f32>, @location(
 @vertex
 fn vs_particle(@location(0) pos: vec3<f32>, @location(1) uv: vec2<f32>, @location(2) color: vec4<f32>,
                @location(3) cell: vec4<f32>, @location(4) normal: vec4<f32>) -> VsOut {
-    // Minimal, not static_vertex with an identity matrix: particle quads are
-    // already at their world places, and static_vertex drags the stage
-    // machinery (grass lattice, cell LOD, dynamic floor_shades indexing)
-    // into the startup particle pipelines, which force-closes on Adreno
-    // (#474). env/normal/fog are kept for fs_particle_soft_alpha.
+    // Minimal particle vertex, slimmer than the #619 version (which still
+    // force-closes on Adreno in v0.9.3): no env_uv / fog_of / cut_near
+    // calls. No fs_particle* reads fog or dropped, and
+    // fs_particle_soft_alpha reads only uv (plain), color, env.w (the
+    // fresnel switch), normal and world — so exactly those are written.
+    // (env_uv's flag-driven uv rewrite and the near-cut drop are therefore
+    // not applied to particles; that is the trade that launched on Adreno
+    // in the fork's V4 isolation build.)
     var o: VsOut;
     o.clip = g.view_proj * vec4(pos, 1.0);
-    o.uv = env_uv(uv, normal, pos, g.eye.xyz);
+    o.uv = uv;
     o.color = color;
     o.world = pos;
     o.normal = normal.xyz;
     o.env = cell;
-    o.fog = fog_of(normal, o.clip.w);
-    o.dropped = select(0.0, 1.0, cut_near(o.clip.w, cell));
     return o;
 }
 
