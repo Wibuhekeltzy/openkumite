@@ -348,7 +348,9 @@ Headless example tools live in `crates/kumite_game/examples/` (`cpu_match`, `tra
 
 ## Android build
 
-The main renderer tries OpenGL ES first on Adreno and when Vulkan setup fails.
+The main Android renderer tries Vulkan first and falls back to OpenGL ES if
+setup returns an error. Android Adreno GPUs use a simpler particle vertex
+shader at startup. Other GPUs keep their existing particle shader.
 The selected GPU and backend appear in `adb logcat -s openkumite`. Bloody Roar uses
 its own renderer once opened.
 

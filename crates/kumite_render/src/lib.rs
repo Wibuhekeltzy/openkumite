@@ -830,9 +830,21 @@ fn scene_shader(backend: wgpu::Backend) -> std::borrow::Cow<'static, str> {
     }
 }
 
+// Keep the original shader source and entry point on every other device.
+fn scene_program(backend: wgpu::Backend, android: bool, name: &str) -> (std::borrow::Cow<'static, str>, &'static str) {
+    let mut shader = scene_shader(backend);
+    if android && name.to_ascii_lowercase().contains("adreno") {
+        shader.to_mut().push_str(concat!("\n", include_str!("adreno.wgsl")));
+        (shader, "vs_particle_adreno")
+    } else {
+        (shader, "vs_particle")
+    }
+}
+
 #[cfg(any(target_os = "android", test))]
-fn adreno(name: &str) -> bool {
-    name.to_ascii_lowercase().contains("adreno")
+fn android_backends(allowed: wgpu::Backends) -> impl Iterator<Item = wgpu::Backends> {
+    use wgpu::Backends;
+    [Backends::VULKAN, Backends::GL].into_iter().filter(move |&b| allowed.contains(b))
 }
 
 impl Renderer {
@@ -842,33 +854,24 @@ impl Renderer {
         pollster::block_on(Self::new_async(target, width, height))
     }
 
-    /// On Android, surface creation or device setup can fail after
-    /// adapter selection. Retry with a fresh surface and instance. For
-    /// Adreno (#474), try GLES before building Vulkan pipelines.
+    /// Try Vulkan first. On a recoverable setup failure use a fresh
+    /// instance and surface for GLES. Some Adreno drivers terminate
+    /// the process inside GLES setup, preventing a retry (#474).
     #[cfg(target_os = "android")]
     pub fn new(target: impl Into<wgpu::SurfaceTarget<'static>> + Clone, width: u32, height: u32) -> Result<Self> {
-        use wgpu::Backends;
         let allowed = wgpu::InstanceDescriptor::new_without_display_handle_from_env().backends;
-        let mut deferred = false;
         let mut errors = Vec::new();
-        for (i, backend) in [Backends::VULKAN, Backends::GL, Backends::VULKAN].into_iter().enumerate() {
-            if !allowed.contains(backend) || (i == 2 && !deferred) {
-                continue;
-            }
+        for backend in android_backends(allowed) {
             let mut desc = wgpu::InstanceDescriptor::new_without_display_handle_from_env();
             desc.backends = backend;
             let instance = wgpu::Instance::new(desc);
-            let attempt = || -> Result<Option<Self>> {
+            let attempt = || -> Result<Self> {
                 let surface = instance.create_surface(target.clone())?;
                 let adapter = pollster::block_on(Self::adapter(&instance, Some(&surface)))?;
-                pollster::block_on(Self::with_adapter(instance, Some(surface), adapter, width, height)).map(Some)
+                pollster::block_on(Self::with_adapter(instance, Some(surface), adapter, width, height))
             };
             match attempt() {
-                Ok(Some(renderer)) => return Ok(renderer),
-                Ok(None) => {
-                    deferred = true;
-                    log::info!("Adreno detected, trying GLES before Vulkan");
-                }
+                Ok(renderer) => return Ok(renderer),
                 Err(e) => {
                     log::warn!("Android graphics setup on {backend:?} failed: {e:#}");
                     errors.push(format!("{backend:?} {e:#}"));
@@ -1116,7 +1119,7 @@ impl Renderer {
             })
         };
         let glow_blur = ["fs_blur_x", "fs_blur_y"].map(|fs| post(fs, GLOW, None));
-        let source = scene_shader(info.backend);
+        let (source, particle_vs) = scene_program(info.backend, cfg!(target_os = "android"), &info.name);
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("openkumite"), source: wgpu::ShaderSource::Wgsl(source) });
         let layout = |groups: &[Option<&wgpu::BindGroupLayout>]| device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: None, bind_group_layouts: groups, immediate_size: 0 });
         let skinned_layout = layout(&[Some(&globals_layout), Some(&texture_layout), Some(&bones_layout)]);
@@ -1277,14 +1280,14 @@ impl Renderer {
                 })
             });
             // particles: depth-tested against the scene, never written
-            let particle_alpha = make("particles alpha", &static_layout, "vs_particle", "fs_particle_alpha", &static_vb, false, Less, tri, Some(wgpu::BlendState::ALPHA_BLENDING));
+            let particle_alpha = make("particles alpha", &static_layout, particle_vs, "fs_particle_alpha", &static_vb, false, Less, tri, Some(wgpu::BlendState::ALPHA_BLENDING));
             let add = wgpu::BlendComponent { src_factor: wgpu::BlendFactor::One, dst_factor: wgpu::BlendFactor::One, operation: wgpu::BlendOperation::Add };
-            let particle_add = make("particles add", &static_layout, "vs_particle", "fs_particle_add", &static_vb, false, Less, tri, Some(wgpu::BlendState { color: add, alpha: keep }));
-            let soft_alpha = make("particles soft alpha", &static_layout, "vs_particle", "fs_particle_soft_alpha", &static_vb, false, Less, tri, Some(wgpu::BlendState::ALPHA_BLENDING));
-            let soft_add = make("particles soft add", &static_layout, "vs_particle", "fs_particle_soft_add", &static_vb, false, Less, tri, Some(wgpu::BlendState { color: add, alpha: keep }));
+            let particle_add = make("particles add", &static_layout, particle_vs, "fs_particle_add", &static_vb, false, Less, tri, Some(wgpu::BlendState { color: add, alpha: keep }));
+            let soft_alpha = make("particles soft alpha", &static_layout, particle_vs, "fs_particle_soft_alpha", &static_vb, false, Less, tri, Some(wgpu::BlendState::ALPHA_BLENDING));
+            let soft_add = make("particles soft add", &static_layout, particle_vs, "fs_particle_soft_add", &static_vb, false, Less, tri, Some(wgpu::BlendState { color: add, alpha: keep }));
             let taken = wgpu::BlendComponent { operation: wgpu::BlendOperation::ReverseSubtract, ..add };
-            let soft_sub = make("particles soft sub", &static_layout, "vs_particle", "fs_particle_soft_add", &static_vb, false, Less, tri, Some(wgpu::BlendState { color: taken, alpha: keep }));
-            let soft_under = make("particles soft under", &static_layout, "vs_particle", "fs_particle_soft_alpha", &static_vb, false, Always, tri, Some(wgpu::BlendState::ALPHA_BLENDING));
+            let soft_sub = make("particles soft sub", &static_layout, particle_vs, "fs_particle_soft_add", &static_vb, false, Less, tri, Some(wgpu::BlendState { color: taken, alpha: keep }));
+            let soft_under = make("particles soft under", &static_layout, particle_vs, "fs_particle_soft_alpha", &static_vb, false, Always, tri, Some(wgpu::BlendState::ALPHA_BLENDING));
             // shadows: opaque, depth-tested against the stage (the original sorts them behind what stands nearer), never
             // written
             let shade = wgpu::BlendComponent { src_factor: wgpu::BlendFactor::Dst, dst_factor: wgpu::BlendFactor::SrcAlpha, operation: wgpu::BlendOperation::Add };
@@ -3128,11 +3131,30 @@ mod tests {
     }
 
     #[test]
-    fn android_compatibility_is_specific_to_adreno() {
-        assert!(super::adreno("Adreno (TM) 640"));
-        assert!(super::adreno("QUALCOMM ADRENO 730"));
-        assert!(!super::adreno("Mali-G78"));
-        assert!(!super::adreno("Android Emulator OpenGL ES Translator"));
+    fn android_backend_order_respects_explicit_restrictions() {
+        use wgpu::Backends as B;
+        let order = |allowed| android_backends(allowed).collect::<Vec<_>>();
+        assert_eq!(order(B::all()), [B::VULKAN, B::GL]);
+        assert_eq!(order(B::VULKAN), [B::VULKAN]);
+        assert_eq!(order(B::GL), [B::GL]);
+        assert!(order(B::empty()).is_empty());
+    }
+
+    #[test]
+    fn particle_workaround_is_specific_to_android_adreno() {
+        for backend in [wgpu::Backend::Gl, wgpu::Backend::Vulkan, wgpu::Backend::Metal, wgpu::Backend::BrowserWebGpu] {
+            for (android, name) in [(true, "Mali-G78"), (true, "PowerVR"), (true, "Android Emulator OpenGL ES Translator"), (false, "Adreno (TM) 640")] {
+                assert_eq!(scene_program(backend, android, name), (scene_shader(backend), "vs_particle"));
+            }
+        }
+        for backend in [wgpu::Backend::Vulkan, wgpu::Backend::Gl] {
+            for name in ["Adreno (TM) 619", "QUALCOMM ADRENO 730"] {
+                let (shader, entry) = scene_program(backend, true, name);
+                assert_eq!(entry, "vs_particle_adreno");
+                assert!(shader.contains("fn vs_particle_adreno("));
+                assert_eq!(shader.contains("@interpolate(linear)"), backend != wgpu::Backend::Gl);
+            }
+        }
     }
 
     use super::*;
@@ -3232,20 +3254,6 @@ mod tests {
         let px = [200, 100, 50, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
         assert_eq!(halve(2, 2, &px), Some((1, 1, vec![197, 98, 49, 63])));
         assert_eq!(halve(2, 2, &px[..8]), None);
-    }
-
-    /// Adreno startup: vs_particle is minimal — no env_uv / fog_of /
-    /// cut_near calls dragged into the startup particle pipelines.
-    #[test]
-    fn adreno_particle_shader_shape() {
-        let src = include_str!("shader.wgsl");
-        let start = src.find("fn vs_particle(").expect("vs_particle exists");
-        let rest = &src[start..];
-        let end = ["\nfn ", "\n@vertex", "\n@fragment"].iter().filter_map(|m| rest[1..].find(m).map(|i| i + 1)).min().unwrap_or(rest.len());
-        let body = &rest[..end];
-        for call in ["env_uv(", "fog_of(", "cut_near(", "static_vertex(pos"] {
-            assert!(!body.contains(call), "vs_particle has no {call}");
-        }
     }
 
     /// A roll turns the picture anticlockwise: what is to the right of the target goes up.
